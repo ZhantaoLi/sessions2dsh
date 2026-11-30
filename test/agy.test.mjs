@@ -247,21 +247,78 @@ test('agy preserves async [Message] SYSTEM_MESSAGE as unwrapped developer messag
   assert.equal((await verifySession(res.id, options)).importedPrefixMatches, true);
 });
 
-test('agy rejects CHECKPOINT by default and preserves history with --best-effort', async () => {
+const checkpointRow = (step, text) => ({ step_index: step, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(step), content: text, input_tokens: 100, cache_read_tokens: 0 });
+
+test('agy applies CHECKPOINT as a native surface replacement and keeps the full transcript', async () => {
   const rows = [
     ...fixture(),
-    { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(6), content: '继续下一步' },
-    { step_index: 7, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(7), content: '# Resuming from a compaction\n摘要正文' },
+    checkpointRow(6, '# Resuming from a compaction\n摘要正文'),
+    { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(7), content: '继续下一步' },
     { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(8), model: 'gemini-4-neon-high', content: '已基于摘要继续完成。' },
   ];
   const { source, options } = await setup(rows);
-  await assert.rejects(importSession(source, { ...options, write: true }), { code: 'COMPACTION_UNSUPPORTED' });
-  assert(!(await exists(options.targetRoot)));
-  const plan = await planImport(source, { ...options, bestEffort: true });
-  assert(plan.summary.warnings.some(w => /CHECKPOINT/.test(w)));
-  assert(plan.summary.conversions.some(c => /checkpoint/i.test(c.type)));
-  assert(plan.plan.preview.some(m => JSON.stringify(m.content).includes('摘要正文')));
-  const res = await importSession(source, { ...options, bestEffort: true, write: true });
+  const plan = await planImport(source, options);
+  assert.equal(plan.summary.compactions.length, 1);
+  assert.equal(plan.summary.compactions[0].stepIndex, 6);
+  assert.match(plan.summary.compactions[0].summarySha256, /^[a-f0-9]{64}$/);
+  const cpConversions = plan.summary.conversions.filter(c => /replacement/.test(c.type));
+  assert.equal(cpConversions.length, 1);
+  assert.equal(cpConversions[0].stepIndex, 6);
+  assert(cpConversions[0].replacedNodes > 0);
+  assert.deepEqual(plan.plan.preview.map(m => m.role), ['developer', 'user', 'assistant']);
+  assert.match(plan.plan.preview[0].content[0].text, /摘要正文/);
+  assert(!JSON.stringify(plan.plan.preview).includes('请检查这两个文件'));
+  const res = await importSession(source, { ...options, write: true });
+  assert.equal(res.status, 'imported');
+  await withStore(runtime, options.targetRoot, async store => {
+    const reader = await store.open(res.id, 'read');
+    const { events } = await reader.read();
+    await reader.close();
+    assert(JSON.stringify(events).includes('请检查这两个文件'));
+    assert.equal(events.filter(e => e.type === 'user/message').length, 2);
+  });
+  assert.equal((await verifySession(res.id, options)).importedPrefixMatches, true);
+});
+
+test('agy applies chained CHECKPOINT rows in order without keeping earlier summaries active', async () => {
+  const rows = [
+    ...fixture(),
+    checkpointRow(6, '第一份压缩摘要'),
+    { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(7), content: '第一次之后的输入' },
+    { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(8), model: 'gemini-4-neon-high', content: '第一次之后的回复。' },
+    checkpointRow(9, '第二份压缩摘要'),
+    { step_index: 10, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(10), content: '第二次之后的输入' },
+    { step_index: 11, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(11), model: 'gemini-4-neon-high', content: '第二次之后的回复。' },
+  ];
+  const { source, options } = await setup(rows);
+  const plan = await planImport(source, options);
+  assert.equal(plan.summary.compactions.length, 2);
+  assert.deepEqual(plan.plan.preview.map(m => m.role), ['developer', 'user', 'assistant']);
+  const text = JSON.stringify(plan.plan.preview);
+  assert(text.includes('第二份压缩摘要'));
+  assert(!text.includes('第一份压缩摘要'));
+  assert(!text.includes('第一次之后的输入'));
+  const res = await importSession(source, { ...options, write: true });
+  assert.equal(res.status, 'imported');
+  assert.equal((await verifySession(res.id, options)).importedPrefixMatches, true);
+});
+
+test('agy --compaction keep still keeps the summary as an ordinary message', async () => {
+  const rows = [
+    ...fixture(),
+    checkpointRow(6, '摘要正文'),
+    { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(7), content: '继续下一步' },
+    { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(8), model: 'gemini-4-neon-high', content: '已基于摘要继续完成。' },
+  ];
+  const { source, options } = await setup(rows);
+  await assert.rejects(planImport(source, { ...options, compaction: 'drop' }), { code: 'USAGE' });
+  const plan = await planImport(source, { ...options, compaction: 'keep' });
+  assert.equal(plan.summary.compactions, undefined);
+  assert(plan.summary.warnings.some(w => /compaction keep/.test(w)));
+  const text = JSON.stringify(plan.plan.preview);
+  assert(text.includes('继续下一步'));
+  assert(text.includes('摘要正文'));
+  const res = await importSession(source, { ...options, compaction: 'keep', write: true });
   assert.equal(res.status, 'imported');
   assert.equal((await verifySession(res.id, options)).importedPrefixMatches, true);
 });

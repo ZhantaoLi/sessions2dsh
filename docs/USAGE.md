@@ -51,7 +51,8 @@ node bin/sessions2dsh.mjs --help
 | `--from <来源>` | list/preview/import/batch 选择 `claude`（默认）、`codebuddy` 或 `agy`（别名 `antigravity`）；list 另支持 `dsh` |
 | `--source-root /path/to/dir` | 指定所选来源根目录；CodeBuddy 默认 `~/.codebuddy/projects`，agy 默认 `~/.gemini/antigravity-cli` |
 | `--expect-snapshot-sha SHA256` | 单会话锁定 JSONL 与外置结果/媒体附件的完整快照；CodeBuddy 与 agy 预览会显示该值 |
-| `--best-effort` | 尽力导入允许降级（CodeBuddy 外置结果缺失保留截断预览、非连续步骤拆分、压缩信封保留；agy 缺失媒体跳过、`CHECKPOINT` 压缩与运行中快照按现状保留）；所有降级点均写入警告与转换记录 |
+| `--compaction replace\|keep` | agy 压缩检查点处理：`replace`（默认，原件全留，活动上下文替换为摘要）或 `keep`（摘要作为普通消息，压缩前历史继续留在上下文）。仅 agy 接受该选项 |
+| `--best-effort` | 尽力导入允许降级（CodeBuddy 外置结果缺失保留截断预览、非连续步骤拆分、压缩信封保留；agy 缺失媒体跳过、运行中快照按现状保留）；所有降级点均写入警告与转换记录 |
 | `--update` | 开启增量同步：源会话仅在尾部追加新轮次、且目标未产生新对话（在 dsh 中点开触发的系统头刷新视为未分叉）时，原地追加增量事件并更新备份清单 |
 | `--on-conflict skip\|new` | 配合 `--update` 使用；当源前缀改写或目标已在 dsh 续聊分叉时，`skip`（默认）跳过并记录原因，`new` 按当前快照确定性 ID 新建独立会话（不改原会话，重跑不重复建） |
 | `--dsh-home /path/to/.dsh` | 指定 dsh home；也尊重 `DSH_HOME` |
@@ -177,7 +178,7 @@ node bin/sessions2dsh.mjs list --from agy
 node bin/sessions2dsh.mjs preview ~/.gemini/antigravity-cli/brain/<id> --from agy --messages
 node bin/sessions2dsh.mjs import ~/.gemini/antigravity-cli/brain/<id> --from agy --write --app
 
-# 批量预检与导入（含 CHECKPOINT 压缩或运行中快照需显式 --best-effort）
+# 批量预检与导入（运行中快照需显式 --best-effort）
 node bin/sessions2dsh.mjs batch --from agy --report tmp/agy/preflight.json
 node bin/sessions2dsh.mjs batch --from agy --best-effort --write --app --report tmp/agy/import.json
 ```
@@ -185,5 +186,6 @@ node bin/sessions2dsh.mjs batch --from agy --best-effort --write --app --report 
 - **消息与工具**：支持 `USER_INPUT`、`PLANNER_RESPONSE`（`model`、`thinking`、`content`、`tool_calls`；旧版本日志缺少 `model` 时记为 `unknown` 并提示，不从当前配置猜测）和按顺序 1:1 配对的 `GENERIC` 工具结果（保留 `DONE`/`ERROR`/`RUNNING` 状态与错误信息，按步号+序号生成确定性 `callId`）。自动剥离 `USER_INPUT` 外层 `<USER_REQUEST>` 及末尾注入的 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` 标签（原始带标签内容保留在 `source.jsonl` 备份中）。`ERROR_MESSAGE`（API 重试/内容安全拦截）及被拦截产生的空助手响应仅留原件并给出警告。
 - **系统消息**：跳过框架效率提醒（`Reminder: work efficiently.`）与服务重启通知（`[Notice] All your subagents and background tasks have been stopped due to server restart`）；后台任务/代理异步通知（`[Message]`）剥离 `<SYSTEM_MESSAGE>` 外壳后以原生 `developer/message` 保留在当前轮次内，不冒充用户发言。
 - **本地媒体图片**：`media` 中的 `file://` URI 或本地绝对路径（如 `.user_uploaded/`）经 `realpath` 限定在当前 `brain/<id>/` 内，走原生附件链路在内存规范化并在发布时持久化与冷读校验，同时逐字节备份到 `external/` 并纳入 `--expect-snapshot-sha`。路径越界和远程 URL 始终拒绝；文件缺失默认拒绝，加 `--best-effort` 跳过缺失图片并保留其余文本与警告。
-- **运行中、压缩与子代理**：`CASCADE_RUN_STATUS_RUNNING` 运行中会话和 `CHECKPOINT` 压缩检查点默认阻断，加 `--best-effort` 按当前快照或保留全部历史方式降级导入。`parent_conversation_id` / `nesting_depth > 0` 视为子代理，默认排除，加 `--include-subagents` 纳入（子代理以首条 `SYSTEM_MESSAGE` 启动时会自动解包为初始用户任务轮次）。空会话（`step_count = 0` 且无 transcript）在批量中自动记为 `skipped`。
+- **压缩检查点**：`CHECKPOINT` 行的 `content` 是压缩后的替换上下文。默认按此重建活动上下文（surface replacement，`--compaction replace`）：原始事件全量写入，UI 可回看完整历史；模型续聊时只看到摘要与压缩后的步骤。链式压缩逐次替换，最后一处摘要生效。摘要正文写入 `developer/message` 事件，检查点行号、`step_index`、摘要字节数、摘要 SHA256 与检查点输入/缓存读 token 数记入 `compactions` 字段，转换清单记录 `stepIndex` 与被替换节点数。`--compaction keep` 保留旧做法（摘要作为普通消息，压缩前历史继续参与上下文），适合只想通读全部原文的场景。
+- **运行中与子代理**：`CASCADE_RUN_STATUS_RUNNING` 运行中会话默认阻断，加 `--best-effort` 按当前快照降级导入。`parent_conversation_id` / `nesting_depth > 0` 视为子代理，默认排除，加 `--include-subagents` 纳入（子代理以首条 `SYSTEM_MESSAGE` 启动时会自动解包为初始用户任务轮次）。空会话（`step_count = 0` 且无 transcript）在批量中自动记为 `skipped`。
 - **已知边界**：仅适配当前 `transcript_full.jsonl` 协议；早期 `~/.gemini/antigravity` 中采用 `VIEW_FILE` / `RUN_COMMAND` / `EPHEMERAL_MESSAGE` 等独立步类型的旧版日志暂不支持。Windows 上仅安装 DeepSeek Harness Desktop（JS 打包在 `app.asar` 中）时，需配合 `--runtime` 或 `DSH_PACKAGE_ROOT` 指向独立安装的 `@deepseek-ai/dsh`。

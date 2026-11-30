@@ -52,7 +52,7 @@ node bin/sessions2dsh.mjs batch --write --report tmp/import/result.json
 - **工作区**：正常保留原 `cwd` 并登记分组；目录缺失或无效时，改用 dsh 默认工作区。已有导入会话不自动重新分组。
 - **应用刷新**：出现“请重启 DeepSeek Harness 应用”时，先重启再在界面移动、置顶或归档，避免旧状态覆盖新分组。
 - **部分成功**：历史已导入但分组或验证失败时，仍返回非零退出码；按错误提示重试，已导入历史会保留。
-- **支持边界**：CodeBuddy 仅验证过 CLI 2.178.0 的 projects 格式，暂不支持图片/文件、真实压缩和复杂分支；Antigravity（agy）读取 `brain/<id>/.system_generated/logs/transcript_full.jsonl` 与同级只读 `conversation_summaries.db`，支持本地图片附件与多文件快照校验，运行中会话与 `CHECKPOINT` 压缩默认阻断（可加 `--best-effort` 降级保留）。Codex 导入及 dsh 插件尚未实现。
+- **支持边界**：CodeBuddy 仅验证过 CLI 2.178.0 的 projects 格式，暂不支持图片/文件、真实压缩和复杂分支；Antigravity（agy）读取 `brain/<id>/.system_generated/logs/transcript_full.jsonl` 与同级只读 `conversation_summaries.db`，支持本地图片附件与多文件快照校验；`CHECKPOINT` 压缩默认按摘要重建活动上下文（原件完整保留），加 `--compaction keep` 可改为保留压缩前历史；运行中会话需 `--best-effort`。Codex 导入及 dsh 插件尚未实现。
 
 默认读取 `~/.claude/projects`、`~/.codebuddy/projects` 或 `~/.gemini/antigravity-cli`，写入 `$DSH_HOME/sessions`（未设置时为 `~/.dsh/sessions`）。自定义目录、应用验证、置顶、快照锁定和转换规则见 [完整用法](docs/USAGE.md)。
 

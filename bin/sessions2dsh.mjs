@@ -28,7 +28,8 @@ const help = `sessions2dsh — 本地 agent 会话管理（Claude Code / CodeBud
   --messages           预览全部转换后的正文、思考与工具历史
   --include-subagents  list/batch 纳入子代理（默认仅主会话）
   --repair-interrupted 显式为来源缺失结果补“结果未知”的错误记录
-  --best-effort        尽力导入，允许降级：未验证的 dsh 版本、外置结果/媒体读不到时降级保留、压缩边界/运行中快照按现状保留、同一模型步骤被打断时拆成独立步骤
+  --compaction 策略    agy 压缩检查点的处理：replace（默认，原件全留，活动上下文替换为摘要）或 keep（摘要当普通消息保留，压缩前历史继续留在上下文）
+  --best-effort        尽力导入，允许降级：未验证的 dsh 版本、外置结果/媒体读不到时降级保留、其他来源的压缩边界/运行中快照按现状保留、同一模型步骤被打断时拆成独立步骤
   --report 路径        batch 每完成一个会话就原子更新 JSON 报告
   --reuse-receipt 路径  核对并登记旧工具的导入凭据，保留已续聊的会话
   --json               输出 JSON，便于脚本处理
@@ -83,6 +84,7 @@ function display(result, json) {
   if (result.sourceSha256) console.log(`来源 SHA256：${result.sourceSha256}`);
   if (result.snapshotSha256) console.log(`完整快照 SHA256：${result.snapshotSha256}`);
   if (result.duplicate) console.log('目标已包含相同历史前缀；重复导入会跳过，也允许已续聊的目标。');
+  if (result.compactions?.length) console.log(`压缩检查点：${result.compactions.length} 处，按摘要替换活动上下文（原件完整保留）。`);
   if (result.backup) console.log(`备份：${result.backup}`);
   if (result.status === 'verified') console.log(`历史前缀一致：${result.importedEvents}/${result.currentEvents} 条事件；源文件：${result.sourceState}`);
   for (const warning of result.warnings || []) console.log(`提示：${warning}`);
@@ -99,7 +101,7 @@ try {
     update: { type: 'boolean' }, 'on-conflict': { type: 'string' },
     app: { type: 'boolean' }, pin: { type: 'boolean' }, messages: { type: 'boolean' },
     'include-subagents': { type: 'boolean' }, 'repair-interrupted': { type: 'boolean' },
-    'best-effort': { type: 'boolean' },
+    'best-effort': { type: 'boolean' }, compaction: { type: 'string' },
     'workspace-sync': { type: 'boolean' },
     report: { type: 'string' }, 'reuse-receipt': { type: 'string' },
     title: { type: 'string' }, cwd: { type: 'string' }, from: { type: 'string' }, project: { type: 'string' },
@@ -118,6 +120,8 @@ try {
     check(!values.update || ['preview', 'import', 'batch'].includes(command), 'USAGE', '--update 只能用于 preview/import/batch。');
     check(!values['on-conflict'] || values.update, 'USAGE', '--on-conflict 需要配合 --update 使用。');
     check(!values['on-conflict'] || ['skip', 'new'].includes(values['on-conflict']), 'USAGE', '--on-conflict 仅支持 skip 或 new。');
+    check(!values.compaction || ['preview', 'import', 'batch'].includes(command), 'USAGE', '--compaction 只能用于 preview/import/batch。');
+    check(!values.compaction || ['replace', 'keep'].includes(values.compaction), 'USAGE', '--compaction 仅支持 replace 或 keep。');
     check(!values.pin || (command === 'import' && values.write), 'USAGE', '--pin 只能用于 import --write。');
     const options = Object.fromEntries(Object.entries(values).map(([key, value]) => [key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
     let result;

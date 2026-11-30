@@ -38,6 +38,8 @@ async function backupJournals(source, backup) {
 export async function batchImport(supplied = {}) {
   const options = defaults(supplied);
   const adapter = sourceAdapter(options);
+  check(!options.compaction || (adapter.kind === 'agy' && ['replace', 'keep'].includes(options.compaction)),
+    'USAGE', '--compaction 仅适用于 agy 来源，可选 replace 或 keep。');
   if (options.write && options.app) options._rpc = await connectApp(options.appLog);
   const candidates = (await listSessions(options)).filter(item => !options.project || [item.project, item.cwd, item.title, item.id].some(value => value?.toLowerCase().includes(options.project.toLowerCase())));
   const report = { schemaVersion: 1, startedAt: new Date().toISOString(), write: !!options.write,

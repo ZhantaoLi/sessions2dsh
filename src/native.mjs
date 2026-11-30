@@ -4,7 +4,7 @@ import { check } from './errors.mjs';
 
 // Source-neutral items: user, assistant (one model step), or tool result.
 // Claude's established converter stays frozen to preserve published prefixes.
-export function buildNativeSession(input, runtime, { items, cwd, title, skipped = [], warnings = [], conversions = [] }, options = {}) {
+export function buildNativeSession(input, runtime, { items, cwd, title, skipped = [], warnings = [], conversions = [], compactions = [] }, options = {}) {
   check(isAbsolute(cwd || ''), 'SOURCE_CWD', '来源没有绝对工作目录；请用 --cwd 明确指定。');
   check(items.length && items[0].kind === 'user', 'NO_USER_MESSAGE', '没有可导入的用户对话，或历史未从用户消息开始。');
   // The `agent-sessions/...` namespace feeds the derived target session ID. Do not
@@ -20,7 +20,8 @@ export function buildNativeSession(input, runtime, { items, cwd, title, skipped 
   const mapping = [], pending = new Map(), usedCalls = new Set(), activeCalls = new Map();
   let time = header.createdAt, turn = 1, step = 0, openTurn = false, openStep = false, completed = false;
   const add = (type, data, surface = false) => {
-    const event = { ...session.append(type, data, ...(surface ? [{ surfaceOp: 'append' }] : [])), time };
+    const placement = surface === true ? { surfaceOp: 'append' } : surface || null;
+    const event = { ...session.append(type, data, ...(placement ? [placement] : [])), time };
     events.push(event); return event;
   };
   const messageId = (item, kind) => stableUuid(`${identity}/${item.ids.join('/')}/${kind}`);
@@ -69,6 +70,25 @@ export function buildNativeSession(input, runtime, { items, cwd, title, skipped 
         record(item, add('developer/message', { turn, step, message }, true));
         add('step/end', { turn, step });
       }
+    } else if (item.kind === 'checkpoint') {
+      // A source compaction replaces the model context without deleting the
+      // transcript: the summary becomes the active node and every earlier
+      // node is retired by a surface replacement.
+      check(openTurn, 'ORPHAN_CONTEXT', `第 ${item.lines[0]} 行压缩检查点没有用户轮次。`);
+      // The system-prompt head is only rewritable by another system/message over
+      // exactly that node, so a compaction replacement starts after it.
+      const kinds = new Map(events.map(event => [event.seq, event.type]));
+      const replaced = [...session.surface.nodes].filter(seq => kinds.get(seq) !== 'system/message');
+      check(replaced.length, 'COMPACTION_UNSUPPORTED', '压缩边界没有可替换的旧上下文。');
+      completed = true;
+      closeTurn(); time = item.time; turn++; step = 0; openTurn = true;
+      add('turn/start', { turn });
+      step++; add('step/start', { turn, step });
+      const message = { ...runtime.createDeveloperMessage({ content: item.content, source: { kind: 'user' } }), id: messageId(item, 'checkpoint') };
+      record(item, add('developer/message', { turn, step, message },
+        { surfaceOp: { op: 'replace', startSeq: replaced[0], endSeq: replaced.at(-1) }, sourceEventSeqs: replaced }));
+      add('step/end', { turn, step }); openStep = false;
+      conversions.push({ line: item.lines[0], type: 'source compaction → native surface replacement', stepIndex: item.stepIndex, replacedNodes: replaced.length });
     } else if (item.kind === 'result') {
       const callId = activeCalls.get(item.callId);
       check(openStep && pending.has(callId), 'ORPHAN_RESULT', `第 ${item.lines[0]} 行工具结果没有对应的待完成调用。`);
@@ -110,12 +130,12 @@ export function buildNativeSession(input, runtime, { items, cwd, title, skipped 
   const counts = { users: 0, assistants: 0, toolCalls: 0, toolResults: 0, reasoning: 0 };
   for (const item of items) {
     if (item.kind === 'user' || item.kind === 'context') counts.users++;
-    else if (item.kind === 'developer') continue;
+    else if (item.kind === 'developer' || item.kind === 'checkpoint') continue;
     else if (item.kind === 'result') counts.toolResults++;
     else { counts.assistants++; counts.reasoning += item.content.filter(b => b.type === 'reasoning').length; counts.toolCalls += item.content.filter(b => b.type === 'tool-call').length; }
   }
   counts.toolResults += conversions.filter(c => c.type.startsWith('missing tool result')).length;
-  return { header, events, title, mapping, skipped, warnings, conversions, counts,
-    limitations: ['token 流与耗时为重建，非来源原始逐 token 数据', '运行配置、签名、用量和列表摘要仅在原件备份中保留', '真实压缩、复杂分支和未知内容块暂不支持'],
+  return { header, events, title, mapping, skipped, warnings, conversions, compactions, counts,
+    limitations: ['token 流与耗时为重建，非来源原始逐 token 数据', '运行配置、签名、用量和列表摘要仅在原件备份中保留', '没有可验证边界的压缩、复杂分支和未知内容块暂不支持'],
     preview: restored.deriveMessages().map(({ role, content }) => ({ role, content })) };
 }

@@ -192,10 +192,6 @@ export async function readAgy(path, options = {}) {
     check(Number.isSafeInteger(row.step_index) && row.step_index >= 0, 'INVALID_JSONL', `第 ${index + 1} 行缺少有效的 step_index。`);
     check(lastStep === undefined || row.step_index > lastStep, 'BRANCH_UNSUPPORTED', `第 ${index + 1} 行 step_index 非严格递增，无法确认单链历史。`);
     check(Number.isSafeInteger(Date.parse(row.created_at)) && Date.parse(row.created_at) >= 0, 'TIMESTAMP', `第 ${index + 1} 行时间戳无效。`);
-    if (!options._listMode) {
-      check(row.type !== 'CHECKPOINT' || options.bestEffort, 'COMPACTION_UNSUPPORTED',
-        `第 ${index + 1} 行包含压缩检查点（CHECKPOINT），无法确认历史淘汰边界。确认可接受后加 --best-effort。`);
-    }
     lastStep = row.step_index;
     records.push({ ...row, sourceLine: index + 1 });
   }
@@ -226,8 +222,10 @@ export async function readAgy(path, options = {}) {
 }
 
 export async function prepareAgy(input, options = {}) {
-  const items = [], skipped = [], warnings = [], conversions = [];
+  const items = [], skipped = [], warnings = [], conversions = [], compactions = [];
   const bestEffort = options.bestEffort === true;
+  const compaction = options.compaction || 'replace';
+  check(['replace', 'keep'].includes(compaction), 'USAGE', 'agy 的 --compaction 仅支持 replace 或 keep。');
   const pendingTools = [];
   let hasUserTurn = false;
   let missingModelSteps = 0;
@@ -342,10 +340,19 @@ export async function prepareAgy(input, options = {}) {
       continue;
     }
     if (row.type === 'CHECKPOINT') {
-      check(bestEffort, 'COMPACTION_UNSUPPORTED', `第 ${line} 行包含压缩检查点（CHECKPOINT），无法确认历史淘汰边界。确认可接受后加 --best-effort。`);
       const text = typeof row.content === 'string' ? row.content : '';
+      check(text.trim(), 'CONTENT', `第 ${line} 行压缩检查点缺少摘要正文。`);
+      check(pendingTools.length === 0, 'UNFINISHED_TOOL', `第 ${line} 行压缩检查点出现在工具调用结果收齐之前。`);
+      if (compaction === 'replace' && hasUserTurn) {
+        items.push({ kind: 'checkpoint', content: [{ type: 'text', text }], time, ids: [stepId], lines: [line], stepIndex: row.step_index });
+        compactions.push({ line, stepIndex: row.step_index, summaryBytes: Buffer.byteLength(text), summarySha256: sha256(text),
+          inputTokens: Number.isSafeInteger(row.input_tokens) ? row.input_tokens : null,
+          cacheReadTokens: Number.isSafeInteger(row.cache_read_tokens) ? row.cache_read_tokens : null });
+        continue;
+      }
+      if (compaction === 'replace') warnings.push(`第 ${line} 行压缩检查点之前没有对话，按原样保留摘要正文。`);
+      else warnings.push(`第 ${line} 行压缩检查点按 --compaction keep 保留摘要正文并保留压缩前历史。`);
       conversions.push({ line, type: 'Antigravity checkpoint → kept in conversation, earlier history retained' });
-      warnings.push(`第 ${line} 行包含压缩检查点（CHECKPOINT）；按 --best-effort 保留摘要正文并保留压缩前历史。`);
       items.push({ kind: hasUserTurn ? 'developer' : 'user', content: [{ type: 'text', text }], time, ids: [stepId], lines: [line] });
       hasUserTurn = true;
     }
@@ -357,7 +364,7 @@ export async function prepareAgy(input, options = {}) {
   const firstText = items.find(i => i.kind === 'user')?.content.filter(b => b.type === 'text').map(b => b.text).join(' ') || input.sourceSessionId;
   const prefix = input.isSubagent ? '[Antigravity 子代理]' : '[Antigravity]';
   const title = `${prefix} ${input.summaryTitle || firstText}`;
-  return { items, cwd, title, skipped, warnings, conversions };
+  return { items, cwd, title, skipped, warnings, conversions, compactions };
 }
 
 export async function convertAgy(input, runtime, options) {

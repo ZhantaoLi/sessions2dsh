@@ -78,6 +78,7 @@ function publicPlan(input, plan, options, duplicate) {
   return { source: input.source, sourceKind: input.sourceKind || 'claude', sourceSessionId: input.sourceSessionId, agentId: input.agentId, sourceSha256: input.sourceSha256,
     id: plan.header.id, title: plan.title, cwd: plan.header.cwd, ...(plan.workspace ? { originalCwd: plan.workspace.sourceCwd, workspace: plan.workspace } : {}), targetRoot: options.targetRoot,
     dshVersion: options.dshVersion, duplicate, eventCount: plan.events.length, counts: plan.counts,
+    ...(plan.compactions?.length ? { compactions: plan.compactions } : {}),
     skippedRows: plan.skipped.length, conversions: plan.conversions, warnings: plan.warnings,
     limitations: plan.limitations, ...(options.messages ? { messages: plan.preview } : {}),
     ...(options.bestEffort ? { bestEffort: true } : {}) };
@@ -90,6 +91,8 @@ export async function planImport(path, supplied = {}) {
   check(['skip', 'new'].includes(onConflict), 'USAGE', '--on-conflict 仅支持 skip 或 new。');
   const adapter = sourceAdapter(options);
   check(!options.reuseReceipt || adapter.kind === 'claude', 'REUSE_RECEIPT', '--reuse-receipt 仅适用于旧 Claude 试验。');
+  check(!options.compaction || (adapter.kind === 'agy' && ['replace', 'keep'].includes(options.compaction)),
+    'USAGE', '--compaction 仅适用于 agy 来源，可选 replace 或 keep。');
   const input = await adapter.read(path, options);
   if (options.expectSha) check(input.sourceSha256 === options.expectSha, 'SOURCE_CHANGED', '源文件已变化，与 --expect-sha 不匹配。');
   const runtime = await loadRuntime(options.runtime);

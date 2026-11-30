@@ -323,3 +323,81 @@ test('fast-forward --update treats dsh open/config events (permission/sandbox/ap
   assert.equal(updated2.status, 'updated');
   assert.equal((await verifySession(first.id, options)).importedPrefixMatches, true);
 });
+
+test('fast-forward --update appends agy CHECKPOINT replacements across dsh system-head refresh and chained compactions', async () => {
+  const { source, options } = await setupAgy(agyRows(1));
+  const first = await importSession(source, { ...options, write: true });
+  assert.equal(first.status, 'imported');
+
+  // Simulate dsh opening the session and refreshing its system prompt head.
+  await withStore(runtime, options.targetRoot, async store => {
+    const reader = await store.open(first.id, 'read');
+    const { events } = await reader.read(), header = reader.header;
+    await reader.close();
+    const s = runtime.Session.create(first.id, events, header);
+    const sysSeq = s.surface.nodes[0];
+    s.append('turn/start', { turn: 3 });
+    s.append('step/start', { turn: 3, step: 1 });
+    s.append('system/message', { turn: 3, step: 1, message: runtime.createSystemMessage('refreshed system head') },
+      { surfaceOp: { op: 'replace', startSeq: sysSeq, endSeq: sysSeq }, sourceEventSeqs: [sysSeq] });
+    s.append('step/end', { turn: 3, step: 1 });
+    s.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+    const w = await store.open(first.id, 'write');
+    try { await w.append(s.snapshotEvents(events.length)); } finally { await w.close(); }
+  });
+
+  // Update #1: append a CHECKPOINT followed by a new user/assistant turn.
+  const rows2 = [
+    ...agyRows(1),
+    { step_index: 2, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(2), content: '第一份增量摘要', input_tokens: 1200, cache_read_tokens: 500000 },
+    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(3), content: '第一次压缩后的提问' },
+    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(4), model: 'gemini-4-neon-high', content: '第一次压缩后的回答' },
+  ];
+  await writeFile(source, jsonl(rows2));
+  const updated1 = await importSession(source, { ...options, write: true, update: true });
+  assert.equal(updated1.status, 'updated');
+  assert.equal(updated1.compactions.length, 1);
+  assert.equal((await verifySession(first.id, options)).importedPrefixMatches, true);
+
+  await withStore(runtime, options.targetRoot, async store => {
+    const reader = await store.open(first.id, 'read');
+    const { events } = await reader.read(), header = reader.header;
+    await reader.close();
+    const derived = runtime.Session.create(first.id, events, header).deriveMessages();
+    assert.deepEqual(derived.map(m => m.role), ['system', 'developer', 'user', 'assistant']);
+    assert(JSON.stringify(derived).includes('第一份增量摘要'));
+    assert(!JSON.stringify(derived).includes('第一轮提问'));
+  });
+
+  // Update #2: chained CHECKPOINT after the first incremental compaction.
+  const rows3 = [
+    ...rows2,
+    { step_index: 5, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(5), content: '第二份增量摘要', input_tokens: 1500, cache_read_tokens: 480000 },
+    { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(6), content: '第二次压缩后的提问' },
+    { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(7), model: 'gemini-4-neon-high', content: '第二次压缩后的回答' },
+  ];
+  await writeFile(source, jsonl(rows3));
+  const updated2 = await importSession(source, { ...options, write: true, update: true });
+  assert.equal(updated2.status, 'updated');
+  assert.equal(updated2.compactions.length, 2);
+  assert.equal((await verifySession(first.id, options)).importedPrefixMatches, true);
+
+  await withStore(runtime, options.targetRoot, async store => {
+    const reader = await store.open(first.id, 'read');
+    const { events } = await reader.read(), header = reader.header;
+    await reader.close();
+    const derived = runtime.Session.create(first.id, events, header).deriveMessages();
+    assert.deepEqual(derived.map(m => m.role), ['system', 'developer', 'user', 'assistant']);
+    const text = JSON.stringify(derived);
+    assert(text.includes('第二份增量摘要'));
+    assert(!text.includes('第一份增量摘要'));
+    assert(!text.includes('第一次压缩后的提问'));
+  });
+
+  // CLI and batch fail fast when --compaction is used on unsupported commands or non-agy sources.
+  await assert.rejects(batchImport({ from: 'claude', compaction: 'keep', targetRoot: options.targetRoot, dataDir: options.dataDir }), { code: 'USAGE' });
+  const cwd = fileURLToPath(new URL('..', import.meta.url));
+  const badList = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'list', '--from', 'agy', '--compaction', 'keep'], { cwd, encoding: 'utf8' });
+  assert.equal(badList.status, 1);
+  assert.match(badList.stderr, /USAGE/);
+});
