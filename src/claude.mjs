@@ -119,12 +119,14 @@ export async function listClaude(root, options = {}) {
       try {
         const input = await readSource(path);
         const users = input.records.filter(r => r.type === 'user' && !r.isMeta);
+        const hasDialogue = input.records.some(r => r.type === 'user' || r.type === 'assistant');
         const first = users.map(r => { try { return contentOf(r).filter(b => b.type === 'text').map(b => b.text).join('\n'); } catch { return ''; } })
           .find(text => text.trim() && !text.trimStart().startsWith('<')) || '';
         const info = await stat(path);
-        sessions.push({ id: input.sourceSessionId, agentId: input.agentId, kind: input.agentId ? 'subagent' : 'main', project: project.name, cwd: users.find(r => r.cwd)?.cwd || '',
+        sessions.push({ id: input.sourceSessionId, agentId: input.agentId, kind: hasDialogue ? (input.agentId ? 'subagent' : 'main') : 'empty', project: project.name, cwd: users.find(r => r.cwd)?.cwd || '',
           title: first.replace(/\s+/g, ' ').slice(0, 100) || basename(path, '.jsonl'), source: path,
-          bytes: info.size, updatedAt: info.mtime.toISOString(), rows: input.records.length });
+          bytes: info.size, updatedAt: info.mtime.toISOString(), rows: input.records.length,
+          ...(hasDialogue ? {} : { skipReason: '来源只有元数据，没有对话。' }) });
       } catch (error) { sessions.push({ source: path, project: project.name, error: error.message }); }
     }
   }

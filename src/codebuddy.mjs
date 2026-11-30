@@ -6,7 +6,7 @@ import { check, ToolError } from './errors.mjs';
 import { buildNativeSession } from './native.mjs';
 
 const semantic = new Set(['message', 'reasoning', 'function_call', 'function_call_result']);
-const metadata = new Set(['session-meta', 'file-history-snapshot', 'model-usage', 'ai-title', 'custom-title', 'turn-metrics']);
+const metadata = new Set(['session-meta', 'file-history-snapshot', 'model-usage', 'ai-title', 'custom-title', 'turn-metrics', 'ptc-execution']);
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const knownSummary = r => r.type === 'summary' && ['initial-user-message', 'periodic', 'pre-compact'].includes(r.providerData?.source) && typeof r.summary === 'string';
 const compactEnvelope = r => r.type === 'message' && r.role === 'user' && Array.isArray(r.content) && r.content.some(b => /<cb_summary\b|<conversation_history_summary\b|data-role=["']compact-summary["']/i.test(b.text || ''));
@@ -93,7 +93,12 @@ export async function prepareCodeBuddy(input, options = {}) {
   const items = [], skipped = [], warnings = [], conversions = [], seen = new Map(), groupKeys = new Map(), knownIds = new Set();
   const bestEffort = options.bestEffort === true;
   const context = { conversions, warnings, bestEffort };
-  let lastRecord, group;
+  let lastRecord, group, deferredMeta = [];
+  const flushGroup = () => {
+    if (!group) return;
+    group = undefined;
+    if (deferredMeta.length) { items.push(...deferredMeta); deferredMeta = []; }
+  };
   const skip = (r, reason) => skipped.push({ line: r.sourceLine, type: r.type, reason });
   for (const row of input.records) {
     const p = row.providerData || {}, line = row.sourceLine;
@@ -146,13 +151,16 @@ export async function prepareCodeBuddy(input, options = {}) {
       if (context) {
         check(p.startsNewUserRequest !== true, 'META_UNSUPPORTED', `第 ${line} 行注入消息同时声明新用户请求，无法确定轮次。`);
         const unwrapped = content.map(b => b.type === 'text' ? { ...b, text: unwrapSystemReminder(b.text) } : b);
-        items.push({ kind: 'developer', content: unwrapped, time: row.timestamp, ids: [row.id], lines: [line] }); group = undefined;
+        const item = { kind: 'developer', content: unwrapped, time: row.timestamp, ids: [row.id], lines: [line] };
+        if (group) deferredMeta.push(item);
+        else items.push(item);
         conversions.push({ line, type: 'CodeBuddy injected reminder → unwrapped developer message in current turn' }); continue;
       }
       if (p.skipRun || local) { skip(row, '本地命令或不发给模型的附带内容'); continue; }
       if (bestEffort && (marked || compactEnvelope(row))) {
+        flushGroup();
         const kind = items.some(i => i.kind === 'user') ? 'developer' : 'user';
-        items.push({ kind, content, time: row.timestamp, ids: [row.id], lines: [line] }); group = undefined; continue;
+        items.push({ kind, content, time: row.timestamp, ids: [row.id], lines: [line] }); continue;
       }
       let channelUnwrapped = false;
       const userContent = content.map(b => {
@@ -162,24 +170,27 @@ export async function prepareCodeBuddy(input, options = {}) {
         return { ...b, text: res.text };
       });
       if (channelUnwrapped) conversions.push({ line, type: 'CodeBuddy channel wrapper → unwrapped user text' });
-      items.push({ kind: 'user', content: userContent, time: row.timestamp, ids: [row.id], lines: [line] }); group = undefined; continue;
+      flushGroup();
+      items.push({ kind: 'user', content: userContent, time: row.timestamp, ids: [row.id], lines: [line] }); continue;
     }
     if (row.type === 'function_call_result') {
       check(nonempty(row.callId) && nonempty(row.name) && ['completed', 'incomplete'].includes(row.status), 'TOOL_CONTENT', `第 ${line} 行工具结果标识或状态无效。`);
       check(row.output?.type === 'text' && typeof row.output.text === 'string', 'TOOL_CONTENT', `第 ${line} 行工具结果不是已支持的文本。`);
+      flushGroup();
       items.push({ kind: 'result', callId: row.callId, name: row.name, content: [{ type: 'text', text: await fullToolOutput(input, row, context) }], isError: row.status !== 'completed' || !!p.toolResult?.error, time: row.timestamp, ids: [row.id], lines: [line] });
-      group = undefined; continue;
+      continue;
     }
     check(row.type !== 'message' || row.role === 'assistant', 'ROLE_UNSUPPORTED', `第 ${line} 行消息角色不支持。`);
     if (row.type === 'message' && p.skipRun === true && p.error && row.status === 'incomplete') {
       textContent(row.content, ['output_text'], line);
       skip(row, '本地错误提示，仅保留原件；不伪造模型响应');
-      warnings.push(`第 ${line} 行本地错误提示未作为模型回复导入，原文在来源备份中。`); group = undefined; continue;
+      warnings.push(`第 ${line} 行本地错误提示未作为模型回复导入，原文在来源备份中。`); flushGroup(); continue;
     }
     check(nonempty(p.model), 'MODEL_METADATA', `第 ${line} 行缺少原模型名称，拒绝猜测。`);
     const hasGroup = nonempty(p.messageId) && nonempty(p.conversationRequestId) && Number.isSafeInteger(p.stepSeq);
     const key = hasGroup ? JSON.stringify([p.conversationRequestId, p.messageId, p.stepSeq]) : row.id;
     if (!group || group.baseKey !== key) {
+      flushGroup();
       const seenStep = groupKeys.get(key);
       check(seenStep === undefined || bestEffort, 'BRANCH_UNSUPPORTED', `第 ${line} 行同一模型步骤非连续复现。`);
       groupKeys.set(key, (seenStep || 0) + 1);
@@ -209,6 +220,7 @@ export async function prepareCodeBuddy(input, options = {}) {
     }
     group.content.push(...blocks); group.ids.push(row.id); group.lines.push(line); group.blockTimes.push(...blocks.map(() => row.timestamp)); group.time = row.timestamp;
   }
+  flushGroup();
   const cwd = options.cwd || input.records.find(r => semantic.has(r.type) && r.cwd)?.cwd;
   const firstText = items.find(i => i.kind === 'user')?.content.map(b => b.text).join(' ') || input.sourceSessionId;
   const title = `[CodeBuddy${input.agentId ? ` 子代理 ${input.agentId.slice(0, 8)}` : ''}] ${firstText}`;
@@ -229,7 +241,7 @@ export async function listCodeBuddy(root, options = {}) {
         if (dir === root || (options.includeSubagents && (e.name === 'subagents' || dir === join(root, project)))) await walk(path, project || e.name);
       } else if (e.isFile() && e.name.endsWith('.jsonl')) {
         try {
-          const input = await readCodeBuddy(path), info = await stat(path);
+          const input = await readCodeBuddy(path, options), info = await stat(path);
           const first = input.records.find(r => r.type === 'message' && r.role === 'user' && !r.providerData?.skipRun && !r.providerData?.isMeta);
           const commandOnly = input.records.every(r => metadata.has(r.type) || knownSummary(r) || (r.type === 'message' && r.role === 'user' && r.providerData?.skipRun === true && !r.providerData?.isMeta));
           sessions.push({ id: input.sourceSessionId, agentId: input.agentId, kind: input.agentId ? 'subagent' : 'main', sourceKind: 'codebuddy', project,

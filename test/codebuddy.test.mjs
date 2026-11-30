@@ -329,3 +329,49 @@ test('CodeBuddy unwraps channel plugin envelopes on user messages without losing
   assert(summary.conversions.some(c => /channel wrapper/.test(c.type)));
   assert.match(summary.title, /^\[CodeBuddy\] test一下$/);
 });
+
+test('CodeBuddy keeps parallel tool calls in one step when an isMeta reminder intervenes and skips ptc-execution telemetry', async () => {
+  const rows = fixture();
+  const reminder = { ...rows[0], id: 'm_between_calls', content: [{ type: 'input_text', text: '<system-reminder>task reminder</system-reminder>' }],
+    providerData: { isMeta: true, skipRun: true, startsNewUserRequest: false, taskReminderKind: 'task' } };
+  const ptcCall = { type: 'ptc-execution', event: 'tool/call', id: 'ptc_1', sessionId: rows[0].sessionId, timestamp: rows[3].timestamp, data: { callId: 'inner_1', name: 'Bash' } };
+  const ptcRes = { type: 'ptc-execution', event: 'tool/result', id: 'ptc_2', sessionId: rows[0].sessionId, timestamp: rows[5].timestamp, data: { callId: 'inner_1', name: 'Bash', status: 'ok' } };
+  // Insert reminder between the two parallel function_calls (rows[3] and rows[4]) and ptc-execution around tool results.
+  const interleaved = [...rows.slice(0, 4), reminder, ptcCall, rows[4], ptcRes, ...rows.slice(5)];
+  const semanticIds = interleaved.filter(r => ['message', 'reasoning', 'function_call', 'function_call_result'].includes(r.type));
+  semanticIds.forEach((row, index) => { if (index) row.parentId = semanticIds[index - 1].id; else delete row.parentId; });
+  const { source, options } = await setup(interleaved);
+  const { plan, summary } = await planImport(source, options);
+  assert.deepEqual(summary.counts, { users: 1, assistants: 2, toolCalls: 2, toolResults: 2, reasoning: 2 });
+  assert(plan.preview.some(m => m.role === 'developer' && m.content[0].text === 'task reminder'));
+  assert.equal(plan.skipped.filter(s => s.type === 'ptc-execution').length, 2);
+  const res = await importSession(source, { ...options, write: true });
+  assert.equal(res.status, 'imported');
+  assert.equal((await verifySession(res.id, options)).importedPrefixMatches, true);
+});
+
+test('CodeBuddy batch --best-effort forwards options to listCodeBuddy for compaction envelopes and Claude batch skips metadata-only files', async () => {
+  const rows = fixture();
+  rows.push({ ...rows[0], id: 'cmp_1', logicalParentId: 'a2',
+    content: [{ type: 'input_text', text: '<cb_summary>批量压缩摘要</cb_summary>' }],
+    providerData: { compactType: 'pre-message-auto', isCompacted: true, isCompactInternal: true } });
+  const { options } = await setup(rows);
+  const strict = await batchImport({ ...options, write: false });
+  assert.equal(strict.totals.failed, 1);
+  const best = await batchImport({ ...options, bestEffort: true, write: true });
+  assert.equal(best.ok, true);
+  assert.equal(best.totals.imported, 1);
+  assert.equal(best.totals.failed, 0);
+
+  // Claude metadata-only JSONL is skipped cleanly in batch instead of failing.
+  const dir = join(root, String(++seq)), claudeRoot = join(dir, 'claude-projects'), proj = join(claudeRoot, 'demo');
+  await mkdir(proj, { recursive: true });
+  await writeFile(join(proj, 'meta-only.jsonl'), jsonl([
+    { type: 'mode', sessionId: 'meta-only' },
+    { type: 'cost-state', sessionId: 'meta-only' },
+  ]));
+  const claudeRep = await batchImport({ from: 'claude', claudeRoot, targetRoot: join(dir, 'sessions'), dataDir: join(dir, 'data'), write: false });
+  assert.equal(claudeRep.ok, true);
+  assert.equal(claudeRep.totals.skipped, 1);
+  assert.equal(claudeRep.totals.failed, 0);
+});
