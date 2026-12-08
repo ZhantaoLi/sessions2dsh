@@ -23,7 +23,7 @@ async function setup(rows) {
   await mkdir(directory);
   const source = join(directory, 'source.jsonl');
   await writeFile(source, jsonl(rows || transcript(`fixture-${counter}`)));
-  return { source, options: { targetRoot: join(directory, 'sessions'), dataDir: join(directory, 'data') } };
+  return { source, options: { from: 'claude', targetRoot: join(directory, 'sessions'), dataDir: join(directory, 'data') } };
 }
 
 test('preview is deterministic and does not create backup or destination files', async () => {
@@ -57,7 +57,7 @@ test('workspace sync preserves an existing cwd and registers a new workspace for
   const rows = transcript('workspace-normal').map(row => ({ ...row, cwd: sourceCwd }));
   const source = join(directory, 'source.jsonl');
   await writeFile(source, jsonl(rows));
-  const result = await importSession(source, { write: true, workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') });
+  const result = await importSession(source, { from: 'claude', write: true, workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') });
   assert.equal(result.cwd, sourceCwd);
   assert.equal(result.workspace.action, 'created-and-attached');
   const registry = JSON.parse(await readFile(join(dshHome, 'storages', 'workspace.json'), 'utf8'));
@@ -81,7 +81,7 @@ test('workspace sync rewrites an invalid cwd to the registered default workspace
   const sourceCwd = join(directory, 'does-not-exist');
   const source = join(directory, 'source.jsonl');
   await writeFile(source, jsonl(transcript('workspace-fallback').map(row => ({ ...row, cwd: sourceCwd }))));
-  const options = { workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') };
+  const options = { from: 'claude', workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') };
   const preview = await planImport(source, options);
   assert.equal(preview.plan.header.cwd, defaultCwd);
   assert.equal(preview.summary.originalCwd, sourceCwd);
@@ -108,7 +108,7 @@ test('workspace sync supplies the default cwd when the source has no cwd field',
   const rows = transcript('workspace-missing-cwd').map(({ cwd, ...row }) => row);
   const source = join(directory, 'source.jsonl');
   await writeFile(source, jsonl(rows));
-  const result = await importSession(source, { write: true, workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') });
+  const result = await importSession(source, { from: 'claude', write: true, workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') });
   assert.equal(result.cwd, defaultCwd);
   assert.equal(result.originalCwd, undefined);
   assert.equal(result.workspace.action, 'fallback-default-and-attach');
@@ -129,7 +129,7 @@ test('workspace sync leaves previously managed sessions alone', async () => {
     global: { initialized: true, defaultWorkspaceId: workspaceId, workspaceIds: [workspaceId], archivedSessionIds: [], pinnedSessionIds: [] },
     tables: { workspaces: { [workspaceId]: { path: defaultCwd, title: 'default-workspace', sessionIds: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } } },
   }));
-  const options = { dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') };
+  const options = { from: 'claude', dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') };
   const first = await importSession(source, { ...options, workspaceSync: false, write: true });
   await rm(sourceCwd, { recursive: true, force: true });
   const retry = await importSession(source, { ...options, workspaceSync: true, write: true });
@@ -251,16 +251,37 @@ test('tampered backups cannot pass verification', async () => {
   await assert.rejects(importSession(source, { ...options, write: true }), { code: 'BACKUP_CHANGED' });
 });
 
-test('CLI emits machine-readable errors and refuses meaningless write flags', () => {
-  const result = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'doctor', '--write', '--json'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' });
+test('CLI emits machine-readable errors, refuses meaningless write flags, and requires explicit --from', async () => {
+  const cwd = new URL('..', import.meta.url);
+  const result = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'doctor', '--write', '--json'], { cwd, encoding: 'utf8' });
   assert.equal(result.status, 1); assert.equal(JSON.parse(result.stderr).code, 'USAGE');
+
+  const doc = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'doctor', '--json'], { cwd, encoding: 'utf8' });
+  assert.equal(doc.status, 0);
+
+  for (const args of [
+    ['bin/sessions2dsh.mjs', 'list', '--json'],
+    ['bin/sessions2dsh.mjs', 'preview', '/tmp/missing.jsonl', '--json'],
+    ['bin/sessions2dsh.mjs', 'import', '/tmp/missing.jsonl', '--json'],
+    ['bin/sessions2dsh.mjs', 'batch', '--json'],
+  ]) {
+    const missing = spawnSync(process.execPath, args, { cwd, encoding: 'utf8' });
+    assert.equal(missing.status, 1);
+    assert.equal(JSON.parse(missing.stderr).code, 'SOURCE');
+  }
+
+  const { batchImport } = await import('../src/batch.mjs');
+  await assert.rejects(listSessions({}), { code: 'SOURCE' });
+  await assert.rejects(planImport('/tmp/missing.jsonl', {}), { code: 'SOURCE' });
+  await assert.rejects(importSession('/tmp/missing.jsonl', {}), { code: 'SOURCE' });
+  await assert.rejects(batchImport({}), { code: 'SOURCE' });
 });
 
 test('session listing reports corrupt files without losing valid neighbors', async () => {
   const folder = join(root, 'claude-projects', 'example'); await mkdir(folder, { recursive: true });
   await writeFile(join(folder, 'valid.jsonl'), jsonl(transcript('listed')));
   await writeFile(join(folder, 'broken.jsonl'), '{');
-  const sessions = await listSessions({ claudeRoot: join(root, 'claude-projects') });
+  const sessions = await listSessions({ from: 'claude', claudeRoot: join(root, 'claude-projects') });
   assert.equal(sessions.length, 2); assert.equal(sessions.filter(item => item.error).length, 1);
   assert(sessions.some(item => item.id === 'listed'));
 });
@@ -339,7 +360,7 @@ test('subagents sharing a parent get distinct identities and workflow paths are 
     await writeFile(source, jsonl(transcript('shared-parent').map(r => ({ ...r, agentId, isSidechain: true }))));
     sources.push(source);
   }
-  const options = { claudeRoot: join(root, 'claude-subagents'), includeSubagents: true, targetRoot: join(root, 'subagent-target') };
+  const options = { from: 'claude', claudeRoot: join(root, 'claude-subagents'), includeSubagents: true, targetRoot: join(root, 'subagent-target') };
   const { includeSubagents, ...defaultOptions } = options;
   assert.equal((await listSessions(defaultOptions)).length, 0);
   assert.equal((await listSessions(options)).length, 2);
@@ -393,7 +414,7 @@ test('batch saves partial failures, continues neighbors, and resumes without dup
   const directory = join(root, 'batch-projects', 'project'); await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'good.jsonl'), jsonl(transcript('batch-good')));
   await writeFile(join(directory, 'bad.jsonl'), '{');
-  const options = { claudeRoot: join(root, 'batch-projects'), targetRoot: join(root, 'batch-sessions'), dataDir: join(root, 'batch-data'), report: join(root, 'batch-report.json') };
+  const options = { from: 'claude', claudeRoot: join(root, 'batch-projects'), targetRoot: join(root, 'batch-sessions'), dataDir: join(root, 'batch-data'), report: join(root, 'batch-report.json') };
   const preview = await batchImport(options);
   assert.equal(preview.totals.preview, 1); assert.equal(preview.totals.failed, 1);
   assert(!(await exists(options.targetRoot))); assert(!(await exists(options.dataDir)));
@@ -451,7 +472,7 @@ async function workspaceCase(name, sourceCwdParts, extraWorkspaces = []) {
     global: { initialized: true, defaultWorkspaceId: workspaceId, workspaceIds: ids, archivedSessionIds: [], pinnedSessionIds: [] },
     tables: { workspaces: tables },
   }));
-  return { directory, sourceCwd, source, options: { write: true, workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') } };
+  return { directory, sourceCwd, source, options: { from: 'claude', write: true, workspaceSync: true, dshHome, targetRoot: join(dshHome, 'sessions'), dataDir: join(directory, 'data') } };
 }
 
 test('a new workspace avoids colliding with an existing display title', async () => {
@@ -505,7 +526,7 @@ test('workspace failures return a nonzero CLI exit and can retry without rewriti
   await chmod(storage, 0o500);
   try {
     const cli = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'import', source,
-      '--dsh-home', options.dshHome, '--data-dir', options.dataDir, '--write'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' });
+      '--from', 'claude', '--dsh-home', options.dshHome, '--data-dir', options.dataDir, '--write'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' });
     assert.equal(cli.status, 1, cli.stdout);
     assert.match(cli.stderr, /工作区.*失败/);
     const listed = await listSessions({ ...options, from: 'dsh' });

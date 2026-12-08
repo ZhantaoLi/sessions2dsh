@@ -6,23 +6,23 @@
 
 ```bash
 node bin/sessions2dsh.mjs doctor
-node bin/sessions2dsh.mjs list --project my-project
+node bin/sessions2dsh.mjs list --from claude --project my-project
 ```
 
 列表会显示源文件的绝对路径。选择一个已结束的主会话：
 
 ```bash
 # 只读预览，不写目标，也不创建备份
-node bin/sessions2dsh.mjs preview /path/to/session.jsonl
+node bin/sessions2dsh.mjs preview /path/to/session.jsonl --from claude
 
 # 查看转换后的全部消息（可能包含很长的工具结果与思考）
-node bin/sessions2dsh.mjs preview /path/to/session.jsonl --messages
+node bin/sessions2dsh.mjs preview /path/to/session.jsonl --from claude --messages
 
 # 实际导入：新增原生会话并保存来源备份
-node bin/sessions2dsh.mjs import /path/to/session.jsonl --write
+node bin/sessions2dsh.mjs import /path/to/session.jsonl --from claude --write
 
 # 核对应用列表/历史，同时在原生注册表置顶（应用重启后显示）
-node bin/sessions2dsh.mjs import /path/to/session.jsonl --write --app --pin
+node bin/sessions2dsh.mjs import /path/to/session.jsonl --from claude --write --app --pin
 
 # 用上一步输出的 ID 验证，允许目标会话已经继续对话
 node bin/sessions2dsh.mjs verify session-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --app
@@ -48,7 +48,7 @@ node bin/sessions2dsh.mjs --help
 | `--workspace-sync` | 使用自定义目标根时启用 dsh 工作区登记；异常 cwd 改写为默认工作区 |
 | `--expect-sha SHA256` | 要求源文件与预览输出的 SHA256 一致，避免审阅后来源变化 |
 | `--claude-root /path/to/projects` | 指定 Claude projects 目录；也尊重 `CLAUDE_CONFIG_DIR` |
-| `--from <来源>` | list/preview/import/batch 选择 `claude`（默认）、`codebuddy` 或 `agy`（别名 `antigravity`）；list 另支持 `dsh` |
+| `--from <来源>` | **必填**（list/preview/import/batch）：`claude`、`codebuddy` 或 `agy`（别名 `antigravity`）；list 另支持 `dsh` |
 | `--source-root /path/to/dir` | 指定所选来源根目录；CodeBuddy 默认 `~/.codebuddy/projects`，agy 默认 `~/.gemini/antigravity-cli` |
 | `--expect-snapshot-sha SHA256` | 单会话锁定 JSONL 与外置结果/媒体附件的完整快照；CodeBuddy 与 agy 预览会显示该值 |
 | `--compaction replace\|keep` | agy 压缩检查点处理：`replace`（默认，原件全留，活动上下文替换为摘要）或 `keep`（摘要作为普通消息，压缩前历史继续留在上下文）。仅 agy 接受该选项 |
@@ -75,18 +75,18 @@ node bin/sessions2dsh.mjs --help
 
 ```bash
 # 所有主会话；省略 --write 仅预检
-node bin/sessions2dsh.mjs batch --report tmp/bulk-import/preflight.json
+node bin/sessions2dsh.mjs batch --from claude --report tmp/bulk-import/preflight.json
 
 # 默认用法：只导入主会话，再通过本机应用 API 验证
-node bin/sessions2dsh.mjs batch --write --app \
+node bin/sessions2dsh.mjs batch --from claude --write --app \
   --report tmp/bulk-import/report.json
 
 # 来源确有缺失结果时才显式启用恢复标记
-node bin/sessions2dsh.mjs batch --repair-interrupted --write --app \
+node bin/sessions2dsh.mjs batch --from claude --repair-interrupted --write --app \
   --report tmp/bulk-import/report.json
 
 # 可选：同时纳入子代理
-node bin/sessions2dsh.mjs batch --include-subagents --write --app \
+node bin/sessions2dsh.mjs batch --from claude --include-subagents --write --app \
   --report tmp/bulk-import/report-with-subagents.json
 ```
 
@@ -167,7 +167,7 @@ node bin/sessions2dsh.mjs batch --from codebuddy --write --app --report tmp/code
 
 空文件、纯元数据及仅本地命令文件在批量中记为 `skipped`，不创建空会话。未知记录、内容块、混合身份、不能确认的父链或模型步骤穿插均逐条失败并继续邻居；存在失败时退出码仍为 1。图片/文件内容块、复杂排队与分支、真正压缩暂未支持。只对稳定快照做一次导入，不自动同步活跃来源。
 
-覆盖面实测（CodeBuddy 2.178.0 projects）：默认扫描 49 份（排除 1 份子代理），14 个可导入、31 个跳过、4 个阻断。隔离验证完成 14 个会话、4,951 条事件、909 次工具调用、1 份外置结果的原生导入/备份/冷读，重跑全部识别为重复。阻断项为外置结果缺失、真实压缩和模型步骤穿插，未靠恢复选项跳过；31 个跳过来自空文件、纯元数据与仅本地命令文件，不会创建空会话。实施记录见 [CODEBUDDY_IMPLEMENTATION.md](CODEBUDDY_IMPLEMENTATION.md)。
+覆盖面实测（CodeBuddy 2.178.0 projects）：默认扫描 49 份（排除 1 份子代理），14 个可导入、31 个跳过、4 个阻断。隔离验证完成 14 个会话、4,951 条事件、909 次工具调用、1 份外置结果的原生导入/备份/冷读，重跑全部识别为重复。阻断项为外置结果缺失、真实压缩和模型步骤穿插，未靠恢复选项跳过；31 个跳过来自空文件、纯元数据与仅本地命令文件，不会创建空会话。
 
 ## Antigravity（agy）
 

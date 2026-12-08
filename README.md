@@ -16,15 +16,15 @@ git clone https://github.com/ZhantaoLi/sessions2dsh.git
 cd sessions2dsh
 node bin/sessions2dsh.mjs doctor
 
-# 默认来源：Claude Code
-node bin/sessions2dsh.mjs list
-node bin/sessions2dsh.mjs preview /path/to/session.jsonl
-node bin/sessions2dsh.mjs import /path/to/session.jsonl --write
+# 必须通过 --from 指定来源：claude、codebuddy 或 agy（别名 antigravity）；list 另支持 dsh
+node bin/sessions2dsh.mjs list --from claude
+node bin/sessions2dsh.mjs preview /path/to/session.jsonl --from claude
+node bin/sessions2dsh.mjs import /path/to/session.jsonl --from claude --write
 ```
 
 默认只预览，**加 `--write` 才实际导入**。来源文件不修改，历史工具不执行，也不自动请求模型。
 
-CodeBuddy 使用 `--from codebuddy`，Antigravity（agy）使用 `--from agy`（别名 `antigravity`）：
+CodeBuddy 与 Antigravity（agy）示例：
 
 ```bash
 node bin/sessions2dsh.mjs list --from codebuddy
@@ -37,11 +37,11 @@ node bin/sessions2dsh.mjs import ~/.gemini/antigravity-cli/brain/<id> --from agy
 ## 批量导入
 
 ```bash
-# 先预检并查看报告
-node bin/sessions2dsh.mjs batch --report tmp/import/preflight.json
+# 先预检并查看报告（--from 可替换为 codebuddy 或 agy）
+node bin/sessions2dsh.mjs batch --from claude --report tmp/import/preflight.json
 
-# 确认后导入；CodeBuddy 添加 --from codebuddy，Antigravity 添加 --from agy
-node bin/sessions2dsh.mjs batch --write --report tmp/import/result.json
+# 确认后导入
+node bin/sessions2dsh.mjs batch --from claude --write --report tmp/import/result.json
 ```
 
 默认仅主会话；加 `--include-subagents` 才导入子代理。一条失败会继续处理其余会话，报告保留每条结果。

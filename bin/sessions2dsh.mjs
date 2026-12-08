@@ -9,11 +9,11 @@ const help = `sessions2dsh — 本地 agent 会话管理（Claude Code / CodeBud
 
 用法：
   node bin/sessions2dsh.mjs doctor
-  node bin/sessions2dsh.mjs list [--from claude|codebuddy|agy|dsh] [--project 关键词]
-  node bin/sessions2dsh.mjs preview <会话.jsonl|会话目录> [--from claude|codebuddy|agy] [--messages]
-  node bin/sessions2dsh.mjs import <会话.jsonl|会话目录> [--from claude|codebuddy|agy] [--write] [--app] [--pin]
+  node bin/sessions2dsh.mjs list --from claude|codebuddy|agy|dsh [--project 关键词]
+  node bin/sessions2dsh.mjs preview <会话.jsonl|会话目录> --from claude|codebuddy|agy [--messages]
+  node bin/sessions2dsh.mjs import <会话.jsonl|会话目录> --from claude|codebuddy|agy [--write] [--app] [--pin]
   node bin/sessions2dsh.mjs verify <session-ID> [--app]
-  node bin/sessions2dsh.mjs batch [--from claude|codebuddy|agy] [--include-subagents] [--write] [--app]
+  node bin/sessions2dsh.mjs batch --from claude|codebuddy|agy [--include-subagents] [--write] [--app]
 
 选项：
   --write              实际新增原生 dsh 会话；省略时仅预览
@@ -36,7 +36,7 @@ const help = `sessions2dsh — 本地 agent 会话管理（Claude Code / CodeBud
   --reuse-receipt 路径  核对并登记旧工具的导入凭据，保留已续聊的会话
   --json               输出 JSON，便于脚本处理
   --claude-root 路径   Claude projects 目录
-  --from 来源         claude（默认）、codebuddy 或 agy（别名 antigravity）；list 另支持 dsh
+  --from 来源         必填（list/preview/import/batch）：claude、codebuddy 或 agy（别名 antigravity）；list 另支持 dsh
   --source-root 路径   当前所选来源的根目录（agy 默认 ~/.gemini/antigravity-cli）
   --dsh-home 路径      dsh home（默认 $DSH_HOME 或 ~/.dsh）
   --target-root 路径   原生会话目录（默认 <dsh-home>/sessions）
@@ -127,6 +127,7 @@ try {
     check(!values.compaction || ['replace', 'keep'].includes(values.compaction), 'USAGE', '--compaction 仅支持 replace 或 keep。');
     check(!values['external-copy-limit'] || ['preview', 'import', 'batch'].includes(command), 'USAGE', '--external-copy-limit 只能用于 preview/import/batch。');
     if (values['external-copy-limit']) parseByteLimit(values['external-copy-limit']);
+    check(!['list', 'preview', 'import', 'batch'].includes(command) || Boolean(values.from?.trim()), 'SOURCE', '必须通过 --from 指定来源：claude、codebuddy 或 agy（list 另支持 dsh）。');
     check(!values.pin || (command === 'import' && values.write), 'USAGE', '--pin 只能用于 import --write。');
     const options = Object.fromEntries(Object.entries(values).map(([key, value]) => [key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
     let result;

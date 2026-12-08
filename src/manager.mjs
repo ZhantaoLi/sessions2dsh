@@ -478,7 +478,8 @@ export async function verifySession(id, supplied = {}) {
 
 export async function listSessions(supplied = {}) {
   const options = defaults(supplied);
-  const source = options.from || 'claude';
+  const source = typeof options.from === 'string' ? options.from.trim() : '';
+  check(source.length > 0, 'SOURCE', '必须通过 --from 指定来源：claude、codebuddy、agy 或 dsh。');
   if (source !== 'dsh') { const adapter = sourceAdapter(options); return adapter.list(adapter.root, options); }
   if (!(await exists(options.targetRoot))) return [];
   const runtime = await loadRuntime(options.runtime);

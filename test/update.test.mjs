@@ -74,7 +74,7 @@ async function setupClaude(rows = transcript('claude-update')) {
   await mkdir(project, { recursive: true });
   const source = join(project, 'session.jsonl');
   await writeFile(source, jsonl(rows));
-  return { dir, source, options: { claudeRoot, targetRoot: join(dir, 'sessions'), dataDir: join(dir, 'data') } };
+  return { dir, source, options: { from: 'claude', claudeRoot, targetRoot: join(dir, 'sessions'), dataDir: join(dir, 'data') } };
 }
 
 test('fast-forward --update appends new turns across chained updates and new media while preserving strict default without --update', async () => {
@@ -276,10 +276,10 @@ test('batch --update reports updated/forked/conflicts totals and CLI validates -
 
   // CLI rejects --on-conflict without --update or invalid value.
   const cwd = fileURLToPath(new URL('..', import.meta.url));
-  const bad1 = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'batch', '--on-conflict', 'new'], { cwd, encoding: 'utf8' });
+  const bad1 = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'batch', '--from', 'claude', '--on-conflict', 'new'], { cwd, encoding: 'utf8' });
   assert.equal(bad1.status, 1);
   assert.match(bad1.stderr, /USAGE/);
-  const bad2 = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'batch', '--update', '--on-conflict', 'invalid'], { cwd, encoding: 'utf8' });
+  const bad2 = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'batch', '--from', 'claude', '--update', '--on-conflict', 'invalid'], { cwd, encoding: 'utf8' });
   assert.equal(bad2.status, 1);
   assert.match(bad2.stderr, /USAGE/);
 });

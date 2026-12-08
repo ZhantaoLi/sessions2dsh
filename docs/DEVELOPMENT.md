@@ -42,7 +42,7 @@ test/                   合成数据与回归测试
 - 默认仅主会话；默认只读预览，显式 `--write` 才导入。
 - 保持已发布会话的 ID、正常输入的事件前缀和已有清单兼容，不自动整理旧会话。
 - 来源语义不确定时拒绝转换。缺失结果恢复不能绕过工具 ID 冲突或没有边界的压缩。
-- agy 的 `CHECKPOINT` 用 surface replacement 表达：原始事件全量保留，替换范围必须排除系统提示头，替换后活动上下文只含摘要与其后的步骤。链式压缩逐次替换，不能把多份摘要同时留在活动中。处理依据见 [AGY_COMPACTION_PLAN.md](AGY_COMPACTION_PLAN.md)。
+- agy 的 `CHECKPOINT` 用 surface replacement 表达：原始事件全量保留，替换范围必须排除系统提示头，替换后活动上下文只含摘要与其后的步骤。链式压缩逐次替换，不能把多份摘要同时留在活动中。
 - `ok` 表示完整流程成功；历史已发布但分组、置顶或应用验证失败时保留历史，返回部分成功及非零退出码。
 - `--app` 只读验证列表和历史；CLI 通过独立原生注册表写分组/置顶，应用需要重启才能读取。
 
@@ -60,6 +60,5 @@ test/                   合成数据与回归测试
 
 ## 后续计划
 
-- [多来源导入](IMPORT_ADAPTERS_PLAN.md)：CodeBuddy 与 Antigravity（agy）已实现，Codex 仍为规划。
-- [dsh 插件入口](DSH_PLUGIN_PLAN.md)：尚未实现。
-- [CodeBuddy 实施记录](CODEBUDDY_IMPLEMENTATION.md)：来源格式与首版验收范围。
+- Codex 导入适配器：待实现。
+- dsh 插件入口：待实现。

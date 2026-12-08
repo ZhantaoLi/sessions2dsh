@@ -3,3 +3,7 @@ data/
 tmp/
 .env
 *.log
+docs/AGY_COMPACTION_PLAN.md
+docs/CODEBUDDY_IMPLEMENTATION.md
+docs/DSH_PLUGIN_PLAN.md
+docs/IMPORT_ADAPTERS_PLAN.md
