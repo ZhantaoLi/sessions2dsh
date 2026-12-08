@@ -60,12 +60,12 @@ export function buildNativeSession(input, runtime, { items, cwd, title, skipped 
       record(item, add('user/message', { ...runtime.createUserMessage({ content: item.content, source: { kind: 'user' } }), id: messageId(item, 'context') }, true));
     } else if (item.kind === 'developer') {
       check(openTurn, 'ORPHAN_CONTEXT', `第 ${item.lines[0]} 行系统上下文没有用户轮次。`);
-      time = item.time;
       const message = { ...runtime.createDeveloperMessage({ content: item.content, source: { kind: 'user' } }), id: messageId(item, 'developer') };
       if (openStep && pending.size) {
+        time = item.time;
         record(item, add('developer/message', { turn, step, message }, true));
       } else {
-        closeStep(); step++;
+        closeStep(); time = item.time; step++;
         add('step/start', { turn, step });
         record(item, add('developer/message', { turn, step, message }, true));
         add('step/end', { turn, step });

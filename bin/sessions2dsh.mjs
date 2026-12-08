@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { listSessions, planImport, importSession, verifySession, doctor } from '../src/manager.mjs';
 import { errorInfo, check } from '../src/errors.mjs';
 import { batchImport } from '../src/batch.mjs';
+import { parseByteLimit } from '../src/snapshot.mjs';
 
 const help = `sessions2dsh — 本地 agent 会话管理（Claude Code / CodeBuddy / Antigravity → dsh）
 
@@ -29,6 +30,7 @@ const help = `sessions2dsh — 本地 agent 会话管理（Claude Code / CodeBud
   --include-subagents  list/batch 纳入子代理（默认仅主会话）
   --repair-interrupted 显式为来源缺失结果补“结果未知”的错误记录
   --compaction 策略    agy 压缩检查点的处理：replace（默认，原件全留，活动上下文替换为摘要）或 keep（摘要当普通消息保留，压缩前历史继续留在上下文）
+  --external-copy-limit 大小  外置附件/结果备份的拷贝阈值，默认 1M：小于等于阈值拷贝到 data/，大于阈值优先硬链接/软链接（不可链接时改记引用）
   --best-effort        尽力导入，允许降级：未验证的 dsh 版本、外置结果/媒体读不到时降级保留、其他来源的压缩边界/运行中快照按现状保留、同一模型步骤被打断时拆成独立步骤
   --report 路径        batch 每完成一个会话就原子更新 JSON 报告
   --reuse-receipt 路径  核对并登记旧工具的导入凭据，保留已续聊的会话
@@ -102,6 +104,7 @@ try {
     app: { type: 'boolean' }, pin: { type: 'boolean' }, messages: { type: 'boolean' },
     'include-subagents': { type: 'boolean' }, 'repair-interrupted': { type: 'boolean' },
     'best-effort': { type: 'boolean' }, compaction: { type: 'string' },
+    'external-copy-limit': { type: 'string' },
     'workspace-sync': { type: 'boolean' },
     report: { type: 'string' }, 'reuse-receipt': { type: 'string' },
     title: { type: 'string' }, cwd: { type: 'string' }, from: { type: 'string' }, project: { type: 'string' },
@@ -122,6 +125,8 @@ try {
     check(!values['on-conflict'] || ['skip', 'new'].includes(values['on-conflict']), 'USAGE', '--on-conflict 仅支持 skip 或 new。');
     check(!values.compaction || ['preview', 'import', 'batch'].includes(command), 'USAGE', '--compaction 只能用于 preview/import/batch。');
     check(!values.compaction || ['replace', 'keep'].includes(values.compaction), 'USAGE', '--compaction 仅支持 replace 或 keep。');
+    check(!values['external-copy-limit'] || ['preview', 'import', 'batch'].includes(command), 'USAGE', '--external-copy-limit 只能用于 preview/import/batch。');
+    if (values['external-copy-limit']) parseByteLimit(values['external-copy-limit']);
     check(!values.pin || (command === 'import' && values.write), 'USAGE', '--pin 只能用于 import --write。');
     const options = Object.fromEntries(Object.entries(values).map(([key, value]) => [key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
     let result;

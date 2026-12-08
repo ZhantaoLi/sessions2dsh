@@ -1,6 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm, symlink, stat, lstat, chmod } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { planImport, importSession, verifySession, listSessions, doctor } from '../src/manager.mjs';
 import { batchImport } from '../src/batch.mjs';
 import { loadRuntime, withStore, exists } from '../src/runtime.mjs';
+import { verifyFileBackups } from '../src/snapshot.mjs';
 
 let root, runtime, samplePng, samplePng2, seq = 0;
 before(async () => {
@@ -536,4 +537,138 @@ test('agy subagent starting with SYSTEM_MESSAGE task prompt imports as unwrapped
   assert.match(res.title, /^\[Antigravity 子代理\]/);
   assert(res.conversions.some(c => /subagent initial SYSTEM_MESSAGE/.test(c.type)));
   assert.equal((await verifySession(res.id, options)).importedPrefixMatches, true);
+});
+
+test('agy SYSTEM_MESSAGE after completed PLANNER_RESPONSE preserves previous step/end timestamp', async () => {
+  const rows = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: '启动任务' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(5), model: 'gemini-4-neon-high', content: '正在等待后台通知。' },
+    { step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(42),
+      content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-20T10:00:42Z sender=task-1 priority=MESSAGE_PRIORITY_HIGH content=后台任务已完成。\n</SYSTEM_MESSAGE>' },
+    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(45), model: 'gemini-4-neon-high', content: '收到完成通知。' },
+  ];
+  const { source, options } = await setup(rows, { id: 'eeeeeeee-0000-0000-0000-000000000006' });
+  const preview = await planImport(source, options);
+  const events = preview.plan.events;
+  const assistantIdx = events.findIndex(e => e.type === 'assistant/message');
+  const stepEnd = events[assistantIdx + 1];
+  const devStart = events[assistantIdx + 2];
+  assert.equal(stepEnd.type, 'step/end');
+  assert.equal(stepEnd.time, Date.parse(iso(5)));
+  assert.equal(devStart.type, 'step/start');
+  assert.equal(devStart.time, Date.parse(iso(42)));
+});
+
+test('agy non-image local media (audio/wav, pdf) imports as native FileBlock attachments with zero preview writes and full verification', async () => {
+  const { brainDir, source, options } = await setup();
+  const uploadDir = join(brainDir, '.user_uploaded');
+  const stepDir = join(brainDir, '.system_generated', 'steps', '2');
+  await mkdir(uploadDir, { recursive: true });
+  await mkdir(stepDir, { recursive: true });
+  const wavBytes = Buffer.concat([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '), Buffer.alloc(64, 0x11)]);
+  const pdfBytes = Buffer.from('%PDF-1.4\n%test-pdf-content\n%%EOF\n');
+  const wavPath = join(uploadDir, 'voice_0.wav');
+  const pdfPath = join(stepDir, 'report.pdf');
+  await writeFile(wavPath, wavBytes);
+  await writeFile(pdfPath, pdfBytes);
+
+  const rows = fixture();
+  rows[0].media = [{ mime_type: 'audio/wav', uri: wavPath.replaceAll('\\', '/') }];
+  rows[2].media = [{ mime_type: 'application/pdf', uri: pathToFileURL(pdfPath).href }];
+  await writeFile(source, jsonl(rows));
+
+  const preview = await planImport(source, options);
+  assert.equal(preview.attachments.size, 2);
+  assert.equal(preview.summary.images, 0);
+  assert.equal(preview.summary.fileAttachments, 2);
+  assert(!(await exists(preview.options.attachmentHome)));
+  assert(!(await exists(options.dataDir)));
+
+  const result = await importSession(source, { ...options, write: true, expectSnapshotSha: preview.summary.snapshotSha256 });
+  assert.equal(result.status, 'imported');
+  assert.equal(result.images, 0);
+  assert.equal(result.fileAttachments, 2);
+
+  await withStore(runtime, options.targetRoot, async store => {
+    const reader = await store.open(result.id, 'read');
+    const { events } = await reader.read(), header = reader.header;
+    await reader.close();
+    const derived = runtime.Session.create(result.id, events, header).deriveMessages();
+    const userMsg = derived.find(m => m.role === 'user');
+    const toolMsg = derived.find(m => m.role === 'tool' && m.content.some(b => b.type === 'file'));
+    assert(userMsg.content.some(b => b.type === 'file' && b.attachment.name === 'voice_0.wav' && b.attachment.bytes === wavBytes.byteLength));
+    assert(toolMsg.content.some(b => b.type === 'file' && b.attachment.name === 'report.pdf' && b.attachment.bytes === pdfBytes.byteLength));
+    const projected = runtime.projectFilesToText(derived, ref => `/readonly/${ref.name}`);
+    assert(JSON.stringify(projected).includes('voice_0.wav'));
+    assert(JSON.stringify(projected).includes('report.pdf'));
+  });
+
+  const verified = await verifySession(result.id, options);
+  assert.equal(verified.imagesVerified, 0);
+  assert.equal(verified.filesVerified, 2);
+  assert.equal(verified.importedPrefixMatches, true);
+
+  // Tampering with stored file attachment under attachments/v1 must fail verification.
+  const store = new runtime.attachment.LocalAttachmentStore(new runtime.Context(), { dshHome: preview.options.attachmentHome });
+  const wavRef = [...preview.attachments.values()].find(a => a.kind === 'file' && a.name === 'voice_0.wav').ref;
+  const wavStoredPath = store.fileHostPath(wavRef);
+  await chmod(wavStoredPath, 0o600);
+  await writeFile(wavStoredPath, Buffer.from('tampered'));
+  await assert.rejects(verifySession(result.id, options), { code: 'ATTACHMENT_VERIFY' });
+});
+
+test('external backup copies small files and hardlinks large files without duplicating bytes, and verifies symlink/attachment-ref modes', async () => {
+  const { dir, brainDir, source, options } = await setup();
+  const uploadDir = join(brainDir, '.user_uploaded');
+  await mkdir(uploadDir, { recursive: true });
+  const smallPngPath = join(uploadDir, 'small.png');
+  const largeWavPath = join(uploadDir, 'large.wav');
+  const largeWavBytes = Buffer.alloc(512, 0x5a);
+  await writeFile(smallPngPath, samplePng);
+  await writeFile(largeWavPath, largeWavBytes);
+
+  const rows = fixture();
+  rows[0].media = [
+    { mime_type: 'image/png', uri: smallPngPath.replaceAll('\\', '/') },
+    { mime_type: 'audio/wav', uri: largeWavPath.replaceAll('\\', '/') },
+  ];
+  await writeFile(source, jsonl(rows));
+
+  // Threshold between samplePng (<200 B) and largeWavBytes (512 B).
+  const res = await importSession(source, { ...options, write: true, externalCopyLimit: 300 });
+  assert.equal(res.status, 'imported');
+  const manifest = JSON.parse(await readFile(join(res.backup, 'manifest.json'), 'utf8'));
+  const imgEntry = manifest.sourceFiles.find(f => f.attachmentKind === 'image');
+  const wavEntry = manifest.sourceFiles.find(f => f.attachmentKind === 'file');
+  assert.equal(imgEntry.backupMode, 'copy');
+  assert.equal(wavEntry.backupMode, 'hardlink');
+
+  const imgBackupStat = await stat(join(res.backup, imgEntry.backup));
+  const imgSrcStat = await stat(smallPngPath);
+  assert.notEqual(imgBackupStat.ino, imgSrcStat.ino);
+
+  const wavBackupStat = await stat(join(res.backup, wavEntry.backup));
+  const wavLinkTargetStat = await stat(wavEntry.linkTarget);
+  assert.equal(wavBackupStat.ino, wavLinkTargetStat.ino);
+  assert.equal((await verifySession(res.id, options)).filesVerified, 1);
+
+  // Verify symlink and attachment-ref backup verification paths directly.
+  const symDir = join(dir, 'sym-backup');
+  await mkdir(join(symDir, 'external'), { recursive: true });
+  await symlink(largeWavPath, join(symDir, wavEntry.backup), 'file');
+  assert((await lstat(join(symDir, wavEntry.backup))).isSymbolicLink());
+  await verifyFileBackups(symDir, [{ ...wavEntry, backupMode: 'symlink' }]);
+
+  const store = new runtime.attachment.LocalAttachmentStore(new runtime.Context(), { dshHome: manifest.attachmentHome });
+  const wavRef = { attachmentId: `sha256:${wavEntry.sha256}`, name: 'large.wav', bytes: largeWavBytes.byteLength };
+  assert(await exists(store.fileHostPath(wavRef)));
+  await verifyFileBackups(symDir, [{ ...wavEntry, backupMode: 'attachment-ref', attachmentRef: wavRef }], {
+    attachmentHome: manifest.attachmentHome, runtime,
+  });
+
+  // CLI rejects invalid --external-copy-limit.
+  const cwd = fileURLToPath(new URL('..', import.meta.url));
+  const badLimit = spawnSync(process.execPath, ['bin/sessions2dsh.mjs', 'preview', source, '--from', 'agy', '--external-copy-limit', 'not-a-size'], { cwd, encoding: 'utf8' });
+  assert.equal(badLimit.status, 1);
+  assert.match(badLimit.stderr, /USAGE/);
 });

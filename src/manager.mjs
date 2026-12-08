@@ -11,9 +11,9 @@ import { connectApp, inspectApp, appIsRunning } from './app.mjs';
 import { prepareAttachments, publishAttachments, verifyAttachments } from './attachments.mjs';
 import { recoverLegacy } from './legacy.mjs';
 import { sourceAdapter } from './sources.mjs';
-import { snapshotDigest, checkSnapshot, backupFilePath, verifyFileBackups, sourceFilesState } from './snapshot.mjs';
+import { snapshotDigest, checkSnapshot, backupExternalFile, parseByteLimit, verifyFileBackups, sourceFilesState } from './snapshot.mjs';
 import { resolveWorkspaceCwd, syncWorkspace, workspaceOptions, pinImportedSession } from './workspace.mjs';
-import { evaluateUpdate, forkSessionId, defaultSegments, inferStoredPrefix } from './update.mjs';
+import { evaluateUpdate, forkSessionId, defaultSegments, inferStoredPrefix, hasUnchangedSourcePrefix } from './update.mjs';
 
 export const APP_RESTART_HINT = '请重启 DeepSeek Harness 应用';
 
@@ -30,6 +30,7 @@ export function defaults(options = {}) {
     workspaceSync: options.workspaceSync ?? !options.targetRoot,
     dataDir: resolve(options.dataDir || fileURLToPath(new URL('../data', import.meta.url))),
     appLog: resolve(options.appLog || join(dshHome, 'web-launcher.log')),
+    externalCopyLimit: parseByteLimit(options.externalCopyLimit),
   };
 }
 function recordPath(options, id) {
@@ -184,7 +185,18 @@ export async function planImport(path, supplied = {}) {
       const savedText = await readFile(join(existingRecord, 'events.json'), 'utf8');
       check(sha256(savedText) === managed.eventsSha256, 'BACKUP_CHANGED', '已有转换事件备份校验失败，拒绝原地更新。');
       const oldEvents = JSON.parse(savedText);
-      evaluation = evaluateUpdate({ stored, oldEvents, manifest: managed, plan, runtime });
+      let sourcePrefixUnchanged = managed.sourceSha256 === input.sourceSha256;
+      if (!sourcePrefixUnchanged && await exists(join(existingRecord, 'source.jsonl'))) {
+        sourcePrefixUnchanged = hasUnchangedSourcePrefix(await readFile(join(existingRecord, 'source.jsonl')), input.bytes);
+      }
+      if (sourcePrefixUnchanged && Array.isArray(managed.sourceFiles) && managed.sourceFiles.length) {
+        const currentFiles = input.files || [];
+        for (const oldFile of managed.sourceFiles) {
+          const matched = currentFiles.find(f => f.backup === oldFile.backup || f.source === oldFile.source);
+          if (!matched || matched.sha256 !== oldFile.sha256) { sourcePrefixUnchanged = false; break; }
+        }
+      }
+      evaluation = evaluateUpdate({ stored, oldEvents, manifest: managed, plan, runtime, sourcePrefixUnchanged });
     } else if (isDeepStrictEqual(stored.header, plan.header) && isDeepStrictEqual(stored.events.slice(0, plan.events.length), plan.events)) {
       evaluation = { action: 'unchanged' };
     } else {
@@ -232,13 +244,40 @@ export async function planImport(path, supplied = {}) {
       updatePlan = { action: 'fork', forkedFrom: baseId, reason: evaluation.reason, message: evaluation.message };
     }
   });
-  return { input, runtime, plan, options, attachments, updatePlan, summary: { ...publicPlan(input, plan, { ...options, dshVersion: runtime.version }, duplicate), images: attachments.size,
+  const imageCount = [...attachments.values()].filter(a => a.kind !== 'file').length;
+  const fileAttachmentCount = [...attachments.values()].filter(a => a.kind === 'file').length;
+  return { input, runtime, plan, options, attachments, updatePlan, summary: { ...publicPlan(input, plan, { ...options, dshVersion: runtime.version }, duplicate), images: imageCount,
+    ...(fileAttachmentCount ? { fileAttachments: fileAttachmentCount } : {}),
     ...(adapter.kind === 'codebuddy' || adapter.kind === 'agy' ? { sourceFiles, snapshotSha256: snap } : {}),
     ...(updatePlan?.action === 'update' ? { appendedEvents: updatePlan.deltaEvents.length } : {}),
     ...(updatePlan?.forkedFrom ? { forkedFrom: updatePlan.forkedFrom } : {}),
     ...(updatePlan?.reason ? { conflictReason: updatePlan.reason } : {}),
     ...(updatePlan?.message ? { conflictMessage: updatePlan.message } : {}),
     ...(plan.legacyBackup || plan.legacyArtifact ? { legacyArtifact: plan.legacyArtifact || { source: plan.legacyBackup.path, sha256: plan.legacyBackup.sha256 } } : {}) } };
+}
+
+async function backupExternalFiles(directory, input, attachments, copyLimit) {
+  const sourceFiles = [];
+  const warnings = [];
+  for (const file of input.files || []) {
+    const entry = attachments.get(`file:${file.reference}`);
+    const isVerbatimFile = entry?.kind === 'file';
+    const meta = await backupExternalFile({
+      directory,
+      file,
+      copyLimit,
+      attachmentPath: isVerbatimFile ? entry.publishedPath : undefined,
+      attachmentRef: isVerbatimFile ? entry.ref : undefined,
+      writeExclusive,
+    });
+    const { bytes: _bytes, ...base } = file;
+    const record = { ...base, size: meta.size, backupMode: meta.backupMode };
+    if (meta.linkTarget) record.linkTarget = meta.linkTarget;
+    if (meta.attachmentRef) record.attachmentRef = meta.attachmentRef;
+    sourceFiles.push(record);
+    if (meta.warning) warnings.push(meta.warning);
+  }
+  return { sourceFiles, warnings };
 }
 
 export async function importSession(path, supplied = {}) {
@@ -268,16 +307,11 @@ export async function importSession(path, supplied = {}) {
         check(sha256(await readFile(join(directory, 'source.jsonl'))) === manifest.sourceSha256 &&
           sha256(await readFile(join(directory, 'events.json'))) === manifest.eventsSha256,
           'BACKUP_CHANGED', '已有来源备份或转换事件校验失败，拒绝更新。');
-        await verifyFileBackups(directory, manifest.sourceFiles);
+        await verifyFileBackups(directory, manifest.sourceFiles, { attachmentHome: manifest.attachmentHome || options.attachmentHome, runtime });
       }
       await checkSnapshot(input);
       await publishAttachments(attachments, runtime, options.attachmentHome);
-      for (const file of input.files || []) {
-        const target = backupFilePath(directory, file.backup);
-        await mkdir(join(directory, 'external'), { recursive: true, mode: 0o700 });
-        if (await exists(target)) check(sha256(await readFile(target)) === file.sha256, 'BACKUP_CONFLICT', '外置结果已有不同备份。');
-        else await writeExclusive(target, file.bytes);
-      }
+      const externalBackup = await backupExternalFiles(directory, input, attachments, options.externalCopyLimit);
       await targetStore(runtime, options, async store => {
         const current = await readStored(store, plan.header.id);
         check(current, 'TARGET_MISSING', '目标会话不存在，无法更新。');
@@ -295,7 +329,7 @@ export async function importSession(path, supplied = {}) {
       const now = new Date().toISOString();
       const updatedManifest = manifest
         ? {
-          ...manifest, ...summary, status: 'published',
+          ...manifest, ...summary, ...(summary.sourceFiles ? { sourceFiles: externalBackup.sourceFiles } : {}), status: 'published',
           updatedAt: now, updateCount: (manifest.updateCount || 0) + 1,
           header: plan.header, eventsSha256: sha256(eventsBytes),
           mapping: plan.mapping, skipped: plan.skipped, segments: updatePlan.nextSegments,
@@ -303,13 +337,14 @@ export async function importSession(path, supplied = {}) {
         : {
           schemaVersion: 1, adapterVersion: 2, status: 'published', createdAt: now, publishedAt: now,
           updatedAt: now, updateCount: 1, adoptedUnmanaged: true,
-          ...summary, attachmentHome: options.attachmentHome, header: plan.header,
+          ...summary, ...(summary.sourceFiles ? { sourceFiles: externalBackup.sourceFiles } : {}), attachmentHome: options.attachmentHome, header: plan.header,
           eventsSha256: sha256(eventsBytes), mapping: plan.mapping, skipped: plan.skipped,
           segments: updatePlan.nextSegments,
           ...(plan.workspace ? { workspace: { ...plan.workspace, status: 'attached' } } : {}),
         };
       await writeAtomic(manifestPath, updatedManifest);
-      const result = { status: 'updated', ...summary, duplicate: false, backup: directory };
+      const result = { status: 'updated', ...summary, ...(summary.sourceFiles ? { sourceFiles: externalBackup.sourceFiles } : {}), duplicate: false, backup: directory };
+      if (externalBackup.warnings.length) result.warnings = [...(result.warnings || []), ...externalBackup.warnings];
       if (!options._suppressAppRestartHint &&
         (options._appRunning === undefined ? await appIsRunning(options.appLog) : options._appRunning)) {
         result.warnings = [...(result.warnings || []), APP_RESTART_HINT];
@@ -330,6 +365,8 @@ export async function importSession(path, supplied = {}) {
       else await writeExclusive(path, old.bytes);
     }
     let manifest;
+    let backupWarnings = [];
+    let backedUpSourceFiles = null;
     if (await exists(manifestPath)) {
       manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
       check(manifest.sourceSha256 === input.sourceSha256 && manifest.eventsSha256 === sha256(JSON.stringify(plan.events)),
@@ -337,29 +374,29 @@ export async function importSession(path, supplied = {}) {
       check(sha256(await readFile(join(directory, 'source.jsonl'))) === manifest.sourceSha256 &&
         sha256(await readFile(join(directory, 'events.json'))) === manifest.eventsSha256,
       'BACKUP_CHANGED', '已有来源备份或转换事件校验失败，请先检查备份。');
-      await verifyFileBackups(directory, manifest.sourceFiles);
+      await verifyFileBackups(directory, manifest.sourceFiles, { attachmentHome: manifest.attachmentHome || options.attachmentHome, runtime });
+      // Source changing during conversion must not create a stale snapshot import.
+      await checkSnapshot(input);
+      await publishAttachments(attachments, runtime, options.attachmentHome);
     } else {
+      // Source changing during conversion must not create a stale snapshot import.
+      await checkSnapshot(input);
+      await publishAttachments(attachments, runtime, options.attachmentHome);
       // A previous interrupted backup write can be reused only when identical.
       for (const [name, bytes] of [['source.jsonl', input.bytes], ['events.json', Buffer.from(JSON.stringify(plan.events))]]) {
         const target = join(directory, name);
         if (await exists(target)) check((await readFile(target)).equals(bytes), 'BACKUP_CONFLICT', `备份不同：${target}`);
         else await writeExclusive(target, bytes);
       }
-      for (const file of input.files || []) {
-        const target = backupFilePath(directory, file.backup);
-        await mkdir(join(directory, 'external'), { recursive: true, mode: 0o700 });
-        if (await exists(target)) check(sha256(await readFile(target)) === file.sha256, 'BACKUP_CONFLICT', '外置结果已有不同备份。');
-        else await writeExclusive(target, file.bytes);
-      }
+      const externalBackup = await backupExternalFiles(directory, input, attachments, options.externalCopyLimit);
+      backupWarnings = externalBackup.warnings;
+      backedUpSourceFiles = externalBackup.sourceFiles;
       manifest = { schemaVersion: 1, adapterVersion: 2, status: 'prepared', createdAt: new Date().toISOString(),
-        ...summary, attachmentHome: options.attachmentHome, header: plan.header, eventsSha256: sha256(JSON.stringify(plan.events)),
+        ...summary, ...(summary.sourceFiles ? { sourceFiles: backedUpSourceFiles } : {}), attachmentHome: options.attachmentHome, header: plan.header, eventsSha256: sha256(JSON.stringify(plan.events)),
         mapping: plan.mapping, skipped: plan.skipped, segments: defaultSegments(plan.events) };
       if (plan.workspace) manifest.workspace = { ...plan.workspace, status: 'pending' };
       await writeExclusive(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
     }
-    // Source changing during conversion must not create a stale snapshot import.
-    await checkSnapshot(input);
-    await publishAttachments(attachments, runtime, options.attachmentHome);
     let alreadyPresent = false;
     await targetStore(runtime, options, async store => {
       const stored = await readStored(store, plan.header.id);
@@ -384,7 +421,8 @@ export async function importSession(path, supplied = {}) {
     }
     await writeAtomic(manifestPath, manifest);
     const finalStatus = alreadyPresent ? 'already-imported' : updatePlan?.action === 'fork' ? 'forked' : 'imported';
-    const result = { status: finalStatus, ...summary, duplicate: alreadyPresent, backup: directory };
+    const result = { status: finalStatus, ...summary, ...(backedUpSourceFiles && summary.sourceFiles ? { sourceFiles: backedUpSourceFiles } : {}), duplicate: alreadyPresent, backup: directory };
+    if (backupWarnings.length) result.warnings = [...(result.warnings || []), ...backupWarnings];
     if (workspaceResult) result.workspace = workspaceResult;
     if (options.pin) {
       try { result.pin = await pinImportedSession(plan.header.id, options, runtime); }
@@ -415,23 +453,25 @@ export async function verifySession(id, supplied = {}) {
   const source = await readFile(join(directory, 'source.jsonl'));
   const eventsText = await readFile(join(directory, 'events.json'), 'utf8');
   check(sha256(source) === manifest.sourceSha256 && sha256(eventsText) === manifest.eventsSha256, 'BACKUP_CHANGED', '来源备份或转换事件校验失败。');
-  await verifyFileBackups(directory, manifest.sourceFiles);
-  if (manifest.legacyArtifact) check(sha256(await readFile(join(directory, 'legacy-original.v4.jsonl.zstd'))) === manifest.legacyArtifact.sha256,
-    'BACKUP_CHANGED', '旧原生会话备份校验失败。');
   const events = JSON.parse(eventsText);
   const runtime = await loadRuntime(options.runtime);
+  await verifyFileBackups(directory, manifest.sourceFiles, { attachmentHome: manifest.attachmentHome || options.attachmentHome, runtime });
+  if (manifest.legacyArtifact) check(sha256(await readFile(join(directory, 'legacy-original.v4.jsonl.zstd'))) === manifest.legacyArtifact.sha256,
+    'BACKUP_CHANGED', '旧原生会话备份校验失败。');
   const plan = { header: manifest.header, events };
   const stored = await targetStore(runtime, options, store => readStored(store, id));
   check(stored, 'TARGET_MISSING', '目标会话不存在。'); matchesPrefix(stored, plan);
   runtime.Session.create(id, events, manifest.header);
-  const imagesVerified = await verifyAttachments(events, runtime, manifest.attachmentHome || options.attachmentHome);
+  const verifiedAttachments = await verifyAttachments(events, runtime, manifest.attachmentHome || options.attachmentHome);
+  const imagesVerified = verifiedAttachments.images;
+  const filesVerified = verifiedAttachments.files;
   let sourceState = 'missing';
   try { sourceState = sha256(await readFile(manifest.source)) === manifest.sourceSha256 ? 'unchanged' : 'changed'; }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   const externalState = await sourceFilesState(manifest.sourceFiles);
   if (sourceState !== 'changed' && externalState !== 'unchanged') sourceState = externalState;
   const result = { status: 'verified', id, title: manifest.title, importedEvents: events.length, currentEvents: stored.events.length,
-    sourceState, backupMatches: true, imagesVerified, importedPrefixMatches: true, continued: stored.events.length > events.length, backup: directory };
+    sourceState, backupMatches: true, imagesVerified, ...(filesVerified ? { filesVerified } : {}), importedPrefixMatches: true, continued: stored.events.length > events.length, backup: directory };
   if (options.app) result.application = await inspectApp(await connectApp(options.appLog), id, events);
   return result;
 }

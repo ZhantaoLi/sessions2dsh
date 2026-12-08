@@ -1,5 +1,5 @@
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { isUtf8 } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,20 @@ import { buildNativeSession } from './native.mjs';
 import { exists } from './runtime.mjs';
 
 const knownTypes = new Set(['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE']);
-const mimeExt = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+const imageMimeExt = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+const fallbackMimeExt = {
+  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'audio/webm': 'webm',
+  'application/pdf': 'pdf', 'text/plain': 'txt', 'video/mp4': 'mp4',
+};
+function fileExtension(realPath, mediaType) {
+  const name = basename(realPath);
+  const dot = name.lastIndexOf('.');
+  if (dot > 0) {
+    const ext = name.slice(dot + 1).toLowerCase();
+    if (/^[a-z0-9]{1,10}$/.test(ext)) return ext;
+  }
+  return fallbackMimeExt[mediaType] || 'bin';
+}
 const trailingInjectedTags = ['ADDITIONAL_METADATA', 'USER_SETTINGS_CHANGE'];
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const isHarnessReminder = text => /Reminder:\s*work efficiently\./.test(text) && !text.includes('[Message]');
@@ -138,9 +151,9 @@ async function resolveTranscriptPath(path) {
 
 async function resolveMediaFile(media, brainDir, line, bestEffort) {
   check(media && typeof media === 'object', 'ATTACHMENT_UNSUPPORTED', `第 ${line} 行媒体条目格式无效。`);
-  const mediaType = media.mime_type;
-  const ext = mimeExt[mediaType];
-  check(ext, 'ATTACHMENT_UNSUPPORTED', `第 ${line} 行不支持的媒体类型：${mediaType || 'unknown'}。`);
+  const isImage = Boolean(imageMimeExt[media.mime_type]);
+  const attachmentKind = isImage ? 'image' : 'file';
+  const mediaType = isImage ? media.mime_type : (nonempty(media.mime_type) ? media.mime_type : 'application/octet-stream');
   check(typeof media.uri === 'string' && media.uri.length > 0, 'EXTERNAL_RESULT', `第 ${line} 行媒体 URI 缺失。`);
   let reference = null;
   if (media.uri.startsWith('file://')) {
@@ -168,7 +181,9 @@ async function resolveMediaFile(media, brainDir, line, bestEffort) {
     if (bestEffort) return { unreadable: error };
     throw new ToolError('EXTERNAL_RESULT', `第 ${line} 行媒体附件不可读：${reference}`);
   }
-  return { file: { source: real, reference, bytes, sha256: sha256(bytes), backup: `external/${sha256(reference)}.${ext}`, mediaType, uri: media.uri } };
+  const ext = isImage ? imageMimeExt[mediaType] : fileExtension(real, mediaType);
+  const name = basename(real) || 'file';
+  return { file: { source: real, reference, bytes, size: bytes.byteLength, sha256: sha256(bytes), backup: `external/${sha256(reference)}.${ext}`, mediaType, attachmentKind, name, uri: media.uri } };
 }
 
 export async function readAgy(path, options = {}) {
@@ -244,9 +259,20 @@ export async function prepareAgy(input, options = {}) {
       }
       const file = fileByUri.get(media.uri);
       const prepared = file && options.attachments?.get(`file:${file.reference}`);
-      check(prepared, 'ATTACHMENT_UNSUPPORTED', `第 ${row.sourceLine} 行媒体图片尚未经过原生附件校验。`);
-      conversions.push({ line: row.sourceLine, type: 'local media image → native immutable attachment', attachmentId: prepared.ref.attachmentId });
-      blocks.push({ type: 'image', attachment: prepared.ref });
+      check(prepared, 'ATTACHMENT_UNSUPPORTED', `第 ${row.sourceLine} 行媒体附件尚未经过原生附件校验。`);
+      if (prepared.kind === 'file') {
+        conversions.push({
+          line: row.sourceLine,
+          type: `local media file (${file.mediaType}) → native immutable file attachment`,
+          attachmentId: prepared.ref.attachmentId,
+          name: prepared.ref.name,
+          bytes: prepared.ref.bytes,
+        });
+        blocks.push({ type: 'file', attachment: prepared.ref });
+      } else {
+        conversions.push({ line: row.sourceLine, type: 'local media image → native immutable attachment', attachmentId: prepared.ref.attachmentId });
+        blocks.push({ type: 'image', attachment: prepared.ref });
+      }
     }
   };
 

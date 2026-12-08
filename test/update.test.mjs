@@ -401,3 +401,46 @@ test('fast-forward --update appends agy CHECKPOINT replacements across dsh syste
   assert.equal(badList.status, 1);
   assert.match(badList.stderr, /USAGE/);
 });
+
+test('fast-forward --update distinguishes converter-diverged (source prefix unchanged) from prefix-diverged (source rewritten)', async () => {
+  const rows1 = [
+    ...agyRows(1),
+    { step_index: 2, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(2), content: '检查点摘要', input_tokens: 1000, cache_read_tokens: 400000 },
+    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(3), content: '压缩后的提问' },
+    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(4), model: 'gemini-4-neon-high', content: '压缩后的回答' },
+  ];
+  const { source, options } = await setupAgy(rows1, 'dddddddd-1111-2222-3333-444444444444');
+
+  // Import originally with --compaction keep (same structure as pre-replace versions).
+  const first = await importSession(source, { ...options, write: true, compaction: 'keep' });
+  assert.equal(first.status, 'imported');
+
+  // Re-running --update with default --compaction replace on the unchanged source reports converter-diverged, not prefix-diverged.
+  const sameSourceDiffOption = await importSession(source, { ...options, write: true, update: true });
+  assert.equal(sameSourceDiffOption.status, 'skipped-conflict');
+  assert.equal(sameSourceDiffOption.conflictReason, 'converter-diverged');
+
+  // Appending a clean new turn while still using mismatched --compaction replace also reports converter-diverged.
+  const rows2 = [
+    ...rows1,
+    { step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(5), content: '新增追问' },
+    { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(6), model: 'gemini-4-neon-high', content: '新增回答' },
+  ];
+  await writeFile(source, jsonl(rows2));
+  const grownDiffOption = await importSession(source, { ...options, write: true, update: true });
+  assert.equal(grownDiffOption.status, 'skipped-conflict');
+  assert.equal(grownDiffOption.conflictReason, 'converter-diverged');
+
+  // Passing the original --compaction keep fast-forwards cleanly without conflict.
+  const updated = await importSession(source, { ...options, write: true, update: true, compaction: 'keep' });
+  assert.equal(updated.status, 'updated');
+  assert.equal((await verifySession(first.id, options)).importedPrefixMatches, true);
+
+  // Genuine rewrite of an earlier line still reports prefix-diverged.
+  const rewritten = structuredClone(rows2);
+  rewritten[1].content = '被改写的第一轮回答';
+  await writeFile(source, jsonl(rewritten));
+  const realRewrite = await importSession(source, { ...options, write: true, update: true, compaction: 'keep' });
+  assert.equal(realRewrite.status, 'skipped-conflict');
+  assert.equal(realRewrite.conflictReason, 'prefix-diverged');
+});

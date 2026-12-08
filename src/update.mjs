@@ -92,7 +92,23 @@ export function forkSessionId(input, snapshotSha) {
   return `session-${stableUuid(identity)}`;
 }
 
-export function evaluateUpdate({ stored, oldEvents, manifest, plan, runtime }) {
+export function hasUnchangedSourcePrefix(oldBytes, newBytes) {
+  if (!Buffer.isBuffer(oldBytes) || !Buffer.isBuffer(newBytes) || oldBytes.length === 0) return false;
+  if (oldBytes.equals(newBytes)) return true;
+  let trimmed = oldBytes;
+  if (trimmed.length >= 2 && trimmed[trimmed.length - 2] === 0x0d && trimmed[trimmed.length - 1] === 0x0a) {
+    trimmed = trimmed.subarray(0, trimmed.length - 2);
+  } else if (trimmed.length >= 1 && trimmed[trimmed.length - 1] === 0x0a) {
+    trimmed = trimmed.subarray(0, trimmed.length - 1);
+  }
+  if (newBytes.length < trimmed.length || !newBytes.subarray(0, trimmed.length).equals(trimmed)) return false;
+  if (newBytes.length === trimmed.length) return true;
+  return newBytes[trimmed.length] === 0x0a || newBytes[trimmed.length] === 0x0d;
+}
+
+const CONVERTER_DIVERGED_MESSAGE = '源文件已导入前缀未变化，但当前转换输出与旧导入不一致（工具规则升级或导入选项不同）；无法原地追加，可用旧选项重试或 --on-conflict new 另建会话。';
+
+export function evaluateUpdate({ stored, oldEvents, manifest, plan, runtime, sourcePrefixUnchanged = false }) {
   if (!isDeepStrictEqual(stored.header, plan.header)) {
     return { action: 'conflict', reason: 'header-changed', message: '目标会话头（cwd/创建时间/格式）与当前来源不一致。' };
   }
@@ -103,6 +119,7 @@ export function evaluateUpdate({ stored, oldEvents, manifest, plan, runtime }) {
   const totalCanonical = segments.at(-1).canonicalEnd;
   const newDialogue = stripTrailingTitle(plan.events);
   if (newDialogue.length < totalCanonical) {
+    if (sourcePrefixUnchanged) return { action: 'conflict', reason: 'converter-diverged', message: CONVERTER_DIVERGED_MESSAGE };
     return { action: 'conflict', reason: 'prefix-diverged', message: '源会话历史变短或被重写，无法安全追加。' };
   }
   for (let i = 0; i < segments.length; i++) {
@@ -114,6 +131,7 @@ export function evaluateUpdate({ stored, oldEvents, manifest, plan, runtime }) {
       .map(event => shiftEvent(event, prior, seg.targetStart, seg.canonicalEnd, seg.turnOffset));
     const actual = oldEvents.slice(seg.targetStart, seg.targetStart + len);
     if (!isDeepStrictEqual(actual, expected)) {
+      if (sourcePrefixUnchanged) return { action: 'conflict', reason: 'converter-diverged', message: CONVERTER_DIVERGED_MESSAGE };
       return { action: 'conflict', reason: 'prefix-diverged', message: '源会话已导入的历史前缀发生变化，无法原地追加。' };
     }
   }
